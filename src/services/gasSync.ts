@@ -175,6 +175,126 @@ async function pushDirectToGasUrl(
   }
 }
 
+export interface ServerBootstrapResult {
+  backendAvailable: boolean;
+  stale: boolean;
+  status: ServerGasStatus;
+  auth: {
+    authenticated: boolean;
+    token?: string;
+    user?: Record<string, unknown>;
+  };
+  snapshot: GasSyncResult;
+}
+
+export async function fetchServerBootstrap(authToken: string | null): Promise<ServerBootstrapResult | null> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return null;
+  try {
+    const resp = await fetch('/api/bootstrap', {
+      method: 'GET',
+      credentials: 'include',
+      headers: buildAuthHeaders(authToken),
+    });
+    const parsed = await safeParseJsonResponse<{
+      ok?: boolean;
+      stale?: boolean;
+      status?: {
+        configured?: boolean;
+        source?: 'env' | 'server' | 'none';
+        lockedByEnv?: boolean;
+        maskedUrl?: string;
+        lastSyncedAt?: string | null;
+        lastError?: string | null;
+        version?: number;
+        updatedAt?: string;
+        hasSharedData?: boolean;
+      };
+      auth?: {
+        authenticated?: boolean;
+        token?: string;
+        user?: Record<string, unknown>;
+      };
+      snapshot?: {
+        ok?: boolean;
+        error?: string;
+        version?: number;
+        updatedAt?: string;
+        gasConfigured?: boolean;
+        lastGasSyncAt?: string | null;
+        hasData?: boolean;
+        data?: Partial<Record<string, unknown[]>> | null;
+      };
+    }>(resp);
+
+    if (!resp.ok || !parsed.isJson || !parsed.data?.ok) {
+      const staticUrl = loadStaticGasUrl();
+      return {
+        backendAvailable: false,
+        stale: false,
+        status: {
+          backendAvailable: false,
+          configured: Boolean(staticUrl),
+          source: staticUrl ? 'static' : 'none',
+          lockedByEnv: false,
+          maskedUrl: staticUrl ? maskGasUrlClient(staticUrl) : '',
+          lastSyncedAt: null,
+          lastError: null,
+          version: 1,
+          updatedAt: '',
+          hasSharedData: false,
+        },
+        auth: { authenticated: false },
+        snapshot: {
+          ok: false,
+          staticFallback: true,
+          message: 'Server API tidak tersedia pada mode preview statis ini.',
+        },
+      };
+    }
+
+    clearStaticGasUrl();
+    const json = parsed.data;
+    const rawStatus = json.status || {};
+    const rawSnap = json.snapshot || {};
+
+    return {
+      backendAvailable: true,
+      stale: Boolean(json.stale),
+      status: {
+        backendAvailable: true,
+        configured: Boolean(rawStatus.configured),
+        source: rawStatus.source || 'none',
+        lockedByEnv: Boolean(rawStatus.lockedByEnv),
+        maskedUrl: String(rawStatus.maskedUrl || ''),
+        lastSyncedAt: rawStatus.lastSyncedAt || null,
+        lastError: rawStatus.lastError || null,
+        version: Number(rawStatus.version || 1),
+        updatedAt: String(rawStatus.updatedAt || ''),
+        hasSharedData: Boolean(rawStatus.hasSharedData),
+      },
+      auth: {
+        authenticated: Boolean(json.auth?.authenticated),
+        token: json.auth?.token,
+        user: json.auth?.user,
+      },
+      snapshot: {
+        ok: Boolean(rawSnap.ok),
+        version: Number(rawSnap.version || rawStatus.version || 1),
+        gasConfigured: Boolean(rawSnap.gasConfigured ?? rawStatus.configured),
+        lastSyncedAt: rawSnap.lastGasSyncAt || rawStatus.lastSyncedAt || null,
+        data: rawSnap.hasData && rawSnap.data ? rawSnap.data : null,
+        message:
+          rawSnap.error ||
+          (rawSnap.gasConfigured
+            ? 'Data terbaru berhasil dimuat dari Google Sheets (GAS).'
+            : 'Data berhasil dimuat dari server bersama.'),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchServerGasStatus(): Promise<ServerGasStatus | null> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) return null;
   try {

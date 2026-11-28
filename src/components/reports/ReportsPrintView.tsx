@@ -1,6 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { Download, Printer } from 'lucide-react';
-import html2pdf from 'html2pdf.js';
 import { useNayaka } from '../../context/NayakaContext';
 import { addDaysWib, formatTanggalId, todayWib } from '../../utils/dateWib';
 
@@ -56,6 +55,9 @@ export const ReportsPrintView: React.FC = () => {
         reportType === 'AGENDA'
           ? `Lembar_Agenda_NAYAKA_${startDate}_${endDate}.pdf`
           : `Laporan_Peminjaman_NAYAKA_${startDate}_${endDate}.pdf`;
+
+      const html2pdfModule = await import('html2pdf.js');
+      const html2pdf = html2pdfModule.default;
 
       await html2pdf()
         .set({

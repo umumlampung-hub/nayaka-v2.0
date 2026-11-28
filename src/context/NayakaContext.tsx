@@ -42,12 +42,17 @@ import {
   SnapshotOperation,
   STORE_TO_SHEET,
 } from '../services/db';
-import { createInitialSeedDataset } from '../services/seedData';
 import { detectAgendaConflicts, detectLoanConflicts, findAvailableVehicleAndDriver } from '../services/conflictEngine';
+
+const loadSeedDataset = async (): Promise<NayakaSnapshot> => {
+  const mod = await import('../services/seedData');
+  return mod.createInitialSeedDataset();
+};
 import {
   changeServerPassword,
   clearServerGasUrl,
   commitOperationsToGas,
+  fetchServerBootstrap,
   fetchServerGasStatus,
   pullSnapshotFromGas,
   safeParseJsonResponse,
@@ -705,78 +710,81 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [currentUser, pushToast, refreshData]
   );
 
-  // Boot splash screen + bersihkan IndexedDB lama + muat data langsung dari GAS/server
+  // Boot splash screen + bersihkan IndexedDB lama + muat data terpadu dari server/GAS dalam 1 permintaan
   useEffect(() => {
     let active = true;
     const boot = async () => {
-      const start = Date.now();
       cleanupLegacyIndexedDb();
 
       let snap = createEmptySnapshot();
       let srvStatus: ServerGasStatus | null = null;
       let meResp: { authenticated?: boolean; token?: string; user?: User } | null = null;
+      let shouldBgRefresh = false;
 
       if (typeof navigator === 'undefined' || navigator.onLine) {
         try {
           const storedToken = readStoredServerToken();
-          const meHeaders: Record<string, string> = {};
-          if (storedToken) meHeaders.Authorization = `Bearer ${storedToken}`;
+          const bootRes = await fetchServerBootstrap(storedToken);
 
-          const [meResult, statusResult, pullRes] = await Promise.all([
-            fetch('/api/auth/me', { credentials: 'include', headers: meHeaders })
-              .then(async (r) => {
-                if (!r.ok) return null;
-                const parsed = await safeParseJsonResponse<{
-                  authenticated?: boolean;
-                  token?: string;
-                  user?: User;
-                }>(r);
-                return parsed.isJson ? parsed.data : null;
-              })
-              .catch(() => null),
-            fetchServerGasStatus(),
-            pullSnapshotFromGas({ force: true }),
-          ]);
+          if (bootRes && bootRes.backendAvailable) {
+            srvStatus = bootRes.status;
+            meResp = {
+              authenticated: bootRes.auth.authenticated,
+              token: bootRes.auth.token,
+              user: bootRes.auth.user as User | undefined,
+            };
+            shouldBgRefresh = bootRes.stale;
 
-          meResp = meResult;
-          srvStatus = statusResult;
-
-          if (active && srvStatus) {
-            setGasStatus(srvStatus);
-            serverVersionRef.current = srvStatus.version;
-          }
-
-          if (pullRes.ok && pullRes.data) {
-            lastPullAtRef.current = Date.now();
-            if (pullRes.version) serverVersionRef.current = pullRes.version;
-            snap = normalizeRemoteSnapshot(
-              pullRes.data,
-              snap.settings,
-              pullRes.lastSyncedAt || nowWibIso()
-            );
-          } else if (srvStatus?.configured && !pullRes.ok) {
             if (active) {
-              pushToast({
-                title: 'Koneksi Google Sheets Terkendala',
-                message: pullRes.message,
-                variant: 'warning',
-              });
+              setGasStatus(srvStatus);
+              serverVersionRef.current = srvStatus.version;
             }
-          } else if (!srvStatus?.configured && !srvStatus?.hasSharedData) {
-            // Hanya gunakan data awal bila GAS & server bersama belum terisi sama sekali
-            snap = await createInitialSeedDataset();
+
+            const pullRes = bootRes.snapshot;
+            if (pullRes.ok && pullRes.data) {
+              lastPullAtRef.current = Date.now();
+              if (pullRes.version) serverVersionRef.current = pullRes.version;
+              snap = normalizeRemoteSnapshot(
+                pullRes.data,
+                snap.settings,
+                pullRes.lastSyncedAt || nowWibIso()
+              );
+            } else if (srvStatus.configured && !pullRes.ok) {
+              if (active) {
+                pushToast({
+                  title: 'Koneksi Google Sheets Terkendala',
+                  message: pullRes.message,
+                  variant: 'warning',
+                });
+              }
+            } else if (!srvStatus.configured && !srvStatus.hasSharedData) {
+              snap = await loadSeedDataset();
+            }
+          } else {
+            // Mode preview statis tanpa backend /api/*
+            srvStatus = bootRes?.status ?? null;
+            if (active && srvStatus) {
+              setGasStatus(srvStatus);
+            }
+            const pullRes = await pullSnapshotFromGas({ force: true });
+            if (pullRes.ok && pullRes.data) {
+              lastPullAtRef.current = Date.now();
+              snap = normalizeRemoteSnapshot(
+                pullRes.data,
+                snap.settings,
+                pullRes.lastSyncedAt || nowWibIso()
+              );
+            } else if (!srvStatus?.configured) {
+              snap = await loadSeedDataset();
+            }
           }
         } catch {
-          snap = await createInitialSeedDataset();
+          snap = await loadSeedDataset();
         }
       } else {
-        snap = await createInitialSeedDataset();
+        snap = await loadSeedDataset();
       }
 
-      const elapsed = Date.now() - start;
-      if (elapsed < 500) {
-        await new Promise((r) => setTimeout(r, 500 - elapsed));
-      }
       if (!active) return;
 
       if (snap.settings.lastSyncedAt) {
@@ -825,6 +833,9 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setCurrentUser(activeUser);
       setIsBooting(false);
 
+      if (shouldBgRefresh) {
+        void syncNow('pull', { silent: true, forcePull: true });
+      }
       if (resolvedUser && !isGuest(resolvedUser) && (meResp?.authenticated || !srvStatus?.backendAvailable)) {
         void syncFleetComplianceNotifications(snap, resolvedUser, true);
       }
@@ -1062,7 +1073,9 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 variant: 'success',
               });
             }
-            void syncNow('pull', { silent: true, forcePull: true });
+            if (Date.now() - lastPullAtRef.current >= RESUME_MIN_STALE_MS) {
+              void syncNow('pull', { silent: true, forcePull: true });
+            }
             if (loggedUser.role === 'ADMIN' || loggedUser.role === 'PENGELOLA_ASET') {
               void syncFleetComplianceNotifications(undefined, loggedUser, true);
             }
@@ -3259,7 +3272,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       await syncNow('pull', { forcePull: true });
       return;
     }
-    const fresh = await createInitialSeedDataset();
+    const fresh = await loadSeedDataset();
     lastPullAtRef.current = 0;
     dataRef.current = fresh;
     setData(fresh);

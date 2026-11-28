@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -39,7 +39,10 @@ import {
 import { ModalShell } from '../common/ModalShell';
 import { AgendaStatusLabel, PriorityLabel } from '../common/StatusBadge';
 import { AgendaDetailModal } from '../agenda/AgendaDetailModal';
-import { RecordAgendaView } from '../agenda/RecordAgendaView';
+
+const RecordAgendaView = lazy(() =>
+  import('../agenda/RecordAgendaView').then((m) => ({ default: m.RecordAgendaView }))
+);
 
 export const DashboardView: React.FC = () => {
   const { currentUser, data, globalSearch, setActiveMenu } = useNayaka();
@@ -758,11 +761,19 @@ export const DashboardView: React.FC = () => {
         maxWidthClass="max-w-4xl"
       >
         {editingAgenda && (
-          <RecordAgendaView
-            initialAgenda={editingAgenda}
-            onDone={() => setEditingAgenda(null)}
-            onCancel={() => setEditingAgenda(null)}
-          />
+          <Suspense
+            fallback={
+              <div className="py-10 text-center text-xs text-slate-500">
+                Memuat formulir agenda...
+              </div>
+            }
+          >
+            <RecordAgendaView
+              initialAgenda={editingAgenda}
+              onDone={() => setEditingAgenda(null)}
+              onCancel={() => setEditingAgenda(null)}
+            />
+          </Suspense>
         )}
       </ModalShell>
     </div>

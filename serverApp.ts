@@ -20,7 +20,16 @@ const SHARED_STATE_PATH = path.resolve(DATA_DIR, 'shared-state.json');
 
 const SESSION_COOKIE_NAME = 'nayaka_sid';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 hari
-const GAS_PULL_CACHE_TTL_MS = IS_VERCEL ? 0 : 3 * 1000; // Vercel serverless selalu baca langsung dari GAS
+const GAS_PULL_CACHE_TTL_MS = IS_VERCEL ? 10 * 1000 : 15 * 1000;
+const LOGIN_CACHE_FRESH_MS = 60 * 1000;
+const GAS_FETCH_TIMEOUT_MS = 15 * 1000;
+
+function createGasAbortSignal(): AbortSignal | undefined {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(GAS_FETCH_TIMEOUT_MS);
+  }
+  return undefined;
+}
 
 function resolveSessionSecret(): string {
   const envSecret = (process.env.SESSION_SECRET || '').trim();
@@ -196,6 +205,12 @@ function loadSharedState(): SharedState {
 }
 
 const sharedState: SharedState = loadSharedState();
+if (sharedState.hasRemoteOrClientData && sharedState.lastGasSyncAt) {
+  const parsedSyncMs = Date.parse(sharedState.lastGasSyncAt);
+  if (!Number.isNaN(parsedSyncMs) && parsedSyncMs <= Date.now()) {
+    lastGasPullEpochMs = parsedSyncMs;
+  }
+}
 const serverSeedUsers = buildSeedUsersForServer();
 
 function persistSharedState(): void {
@@ -600,7 +615,11 @@ export async function pullFromGasToServerCache(force = false): Promise<{ ok: boo
   gasPullPromise = (async () => {
     try {
       const target = `${gasUrl}${gasUrl.includes('?') ? '&' : '?'}action=getAll`;
-      const resp = await fetch(target, { method: 'GET', redirect: 'follow' });
+      const resp = await fetch(target, {
+        method: 'GET',
+        redirect: 'follow',
+        signal: createGasAbortSignal(),
+      });
       if (!resp.ok) {
         const msg = `GAS merespons HTTP ${resp.status}`;
         lastGasError = msg;
@@ -677,6 +696,7 @@ async function forwardBatchToGas(
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
     redirect: 'follow',
+    signal: createGasAbortSignal(),
     body: JSON.stringify({ action: 'syncBatch', operations }),
   });
 
@@ -707,17 +727,111 @@ export function createNayakaApiApp(): Express {
   app.use(express.json({ limit: '15mb' }));
   app.use(attachAuth);
 
+  // --- COMBINED BOOTSTRAP ROUTE (1 request untuk StartScreen & App boot) ---
+  app.get('/api/bootstrap', async (req: AuthenticatedRequest, res: Response) => {
+    const force = req.query.force === '1' || req.query.force === 'true';
+    const cfg = resolveEffectiveGasConfig();
+
+    let pullError: string | undefined;
+    if (cfg.url) {
+      if (force || !sharedState.hasRemoteOrClientData) {
+        const pullRes = await pullFromGasToServerCache(force);
+        if (!pullRes.ok) {
+          pullError = pullRes.error;
+        }
+      }
+    }
+
+    let authResult: {
+      authenticated: boolean;
+      token?: string;
+      user?: Record<string, unknown>;
+    } = { authenticated: false };
+
+    if (req.authUser) {
+      let users = getEffectiveServerUsers();
+      let matched = users.find((u) => u.id === req.authUser?.uid && u.status === 'AKTIF');
+      if (!matched && cfg.url && sharedState.hasRemoteOrClientData) {
+        await pullFromGasToServerCache(true);
+        users = getEffectiveServerUsers();
+        matched = users.find((u) => u.id === req.authUser?.uid && u.status === 'AKTIF');
+      }
+      if (!matched) {
+        clearSessionCookie(req, res);
+      } else {
+        const freshToken = signSessionToken({
+          uid: matched.id,
+          username: matched.username,
+          role: matched.role,
+          nama: matched.nama,
+          exp: Date.now() + SESSION_TTL_MS,
+        });
+        authResult = {
+          authenticated: true,
+          token: freshToken,
+          user: sanitizeUserForClient(matched as unknown as Record<string, unknown>),
+        };
+      }
+    }
+
+    const cacheAgeMs = lastGasPullEpochMs > 0 ? Date.now() - lastGasPullEpochMs : Infinity;
+    const stale = Boolean(cfg.url) && sharedState.hasRemoteOrClientData && cacheAgeMs >= 5000;
+    const hasData = sharedState.hasRemoteOrClientData || Boolean(cfg.url);
+
+    if (stale && !IS_VERCEL) {
+      void pullFromGasToServerCache(true);
+    }
+
+    res.json({
+      ok: true,
+      stale,
+      status: {
+        configured: Boolean(cfg.url),
+        source: cfg.source,
+        lockedByEnv: cfg.lockedByEnv,
+        maskedUrl: maskGasUrl(cfg.url),
+        lastSyncedAt: sharedState.lastGasSyncAt,
+        lastError: lastGasError,
+        version: sharedState.version,
+        updatedAt: sharedState.updatedAt,
+        hasSharedData: hasData,
+      },
+      auth: authResult,
+      snapshot: {
+        ok: !pullError || sharedState.hasRemoteOrClientData,
+        error: pullError,
+        version: sharedState.version,
+        updatedAt: sharedState.updatedAt,
+        gasConfigured: Boolean(cfg.url),
+        lastGasSyncAt: sharedState.lastGasSyncAt,
+        hasData,
+        data: hasData ? sanitizeSheetsForClient(sharedState.sheets) : null,
+      },
+    });
+  });
+
   // --- AUTH ROUTES ---
   app.get('/api/auth/me', async (req: AuthenticatedRequest, res: Response) => {
     if (!req.authUser) {
       res.json({ ok: true, authenticated: false });
       return;
     }
-    if (resolveEffectiveGasConfig().url) {
+    const cfg = resolveEffectiveGasConfig();
+    const cacheAgeMs = lastGasPullEpochMs > 0 ? Date.now() - lastGasPullEpochMs : Infinity;
+    let users = getEffectiveServerUsers();
+    let matched =
+      sharedState.hasRemoteOrClientData && cacheAgeMs < GAS_PULL_CACHE_TTL_MS
+        ? users.find((u) => u.id === req.authUser?.uid && u.status === 'AKTIF')
+        : undefined;
+
+    if (!matched && cfg.url) {
       await pullFromGasToServerCache(true);
+      users = getEffectiveServerUsers();
+      matched = users.find((u) => u.id === req.authUser?.uid && u.status === 'AKTIF');
+    } else if (!matched) {
+      matched = users.find((u) => u.id === req.authUser?.uid && u.status === 'AKTIF');
     }
-    const users = getEffectiveServerUsers();
-    const matched = users.find((u) => u.id === req.authUser?.uid && u.status === 'AKTIF');
+
     if (!matched) {
       clearSessionCookie(req, res);
       res.json({ ok: true, authenticated: false });
@@ -746,14 +860,35 @@ export function createNayakaApiApp(): Express {
       return;
     }
 
-    if (resolveEffectiveGasConfig().url) {
+    const cfg = resolveEffectiveGasConfig();
+    const cacheAgeMs = lastGasPullEpochMs > 0 ? Date.now() - lastGasPullEpochMs : Infinity;
+    const canUseWarmCache =
+      sharedState.hasRemoteOrClientData && cacheAgeMs < LOGIN_CACHE_FRESH_MS;
+
+    let users = getEffectiveServerUsers();
+    let user = canUseWarmCache
+      ? users.find(
+          (u) => u.username.toLowerCase() === usernameOrEmail || u.email.toLowerCase() === usernameOrEmail
+        )
+      : undefined;
+
+    const fastHitValid =
+      Boolean(user) &&
+      user?.status === 'AKTIF' &&
+      verifyPasswordHash(password, user.salt, user.passwordHash);
+
+    if (!fastHitValid && cfg.url) {
       await pullFromGasToServerCache(true);
+      users = getEffectiveServerUsers();
+      user = users.find(
+        (u) => u.username.toLowerCase() === usernameOrEmail || u.email.toLowerCase() === usernameOrEmail
+      );
+    } else if (!user) {
+      user = users.find(
+        (u) => u.username.toLowerCase() === usernameOrEmail || u.email.toLowerCase() === usernameOrEmail
+      );
     }
 
-    const users = getEffectiveServerUsers();
-    const user = users.find(
-      (u) => u.username.toLowerCase() === usernameOrEmail || u.email.toLowerCase() === usernameOrEmail
-    );
     if (!user) {
       res.status(401).json({ ok: false, error: 'Akun tidak ditemukan.' });
       return;
@@ -796,7 +931,7 @@ export function createNayakaApiApp(): Express {
     }
 
     if (resolveEffectiveGasConfig().url) {
-      await pullFromGasToServerCache(true);
+      await pullFromGasToServerCache(false);
     }
 
     const users = getEffectiveServerUsers();
@@ -1084,7 +1219,7 @@ export function createNayakaApiApp(): Express {
     const force = req.query.force === '1' || req.query.force === 'true';
     const cfg = resolveEffectiveGasConfig();
     if (cfg.url) {
-      const pullRes = await pullFromGasToServerCache(force || IS_VERCEL);
+      const pullRes = await pullFromGasToServerCache(force);
       if (!pullRes.ok && !sharedState.hasRemoteOrClientData) {
         res.status(502).json({
           ok: false,

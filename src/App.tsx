@@ -1,22 +1,54 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { NayakaProvider, useNayaka } from './context/NayakaContext';
 import { SplashLoader, StartScreen } from './components/auth/StartScreen';
 import { ServerReauthModal } from './components/auth/ServerReauthModal';
 import { AppShell } from './components/layout/AppShell';
 import { ToastStack } from './components/common/ToastStack';
 import { DashboardView } from './components/dashboard/DashboardView';
-import { ExecutiveBriefView } from './components/executive/ExecutiveBriefView';
-import { CalendarView } from './components/calendar/CalendarView';
-import { TimeAnalyticsView } from './components/analytics/TimeAnalyticsView';
-import { LoansManagementView } from './components/loans/LoansManagementView';
-import { RecordAgendaView } from './components/agenda/RecordAgendaView';
-import { UsersManagementView } from './components/admin/UsersManagementView';
-import { InventoryFormView } from './components/assets/InventoryFormView';
-import { DriversManagementView } from './components/assets/DriversManagementView';
-import { ReportsPrintView } from './components/reports/ReportsPrintView';
-import { NotificationsView } from './components/notifications/NotificationsView';
-import { SettingsAndGuideView } from './components/settings/SettingsAndGuideView';
 import { canAccessMenu } from './utils/rbac';
+
+const ExecutiveBriefView = lazy(() =>
+  import('./components/executive/ExecutiveBriefView').then((m) => ({ default: m.ExecutiveBriefView }))
+);
+const CalendarView = lazy(() =>
+  import('./components/calendar/CalendarView').then((m) => ({ default: m.CalendarView }))
+);
+const TimeAnalyticsView = lazy(() =>
+  import('./components/analytics/TimeAnalyticsView').then((m) => ({ default: m.TimeAnalyticsView }))
+);
+const LoansManagementView = lazy(() =>
+  import('./components/loans/LoansManagementView').then((m) => ({ default: m.LoansManagementView }))
+);
+const RecordAgendaView = lazy(() =>
+  import('./components/agenda/RecordAgendaView').then((m) => ({ default: m.RecordAgendaView }))
+);
+const UsersManagementView = lazy(() =>
+  import('./components/admin/UsersManagementView').then((m) => ({ default: m.UsersManagementView }))
+);
+const InventoryFormView = lazy(() =>
+  import('./components/assets/InventoryFormView').then((m) => ({ default: m.InventoryFormView }))
+);
+const DriversManagementView = lazy(() =>
+  import('./components/assets/DriversManagementView').then((m) => ({ default: m.DriversManagementView }))
+);
+const ReportsPrintView = lazy(() =>
+  import('./components/reports/ReportsPrintView').then((m) => ({ default: m.ReportsPrintView }))
+);
+const NotificationsView = lazy(() =>
+  import('./components/notifications/NotificationsView').then((m) => ({ default: m.NotificationsView }))
+);
+const SettingsAndGuideView = lazy(() =>
+  import('./components/settings/SettingsAndGuideView').then((m) => ({ default: m.SettingsAndGuideView }))
+);
+
+const ViewLoadingFallback: React.FC = () => (
+  <div className="flex min-h-[260px] items-center justify-center rounded-2xl border border-[#E5EAF1] bg-white p-8 dark:border-slate-800 dark:bg-slate-900">
+    <div className="flex items-center gap-3 text-xs font-medium text-[#64748B] dark:text-slate-400">
+      <div className="h-4 w-4 animate-spin rounded-full border-2 border-[#092653] border-t-transparent dark:border-[#D9AA43] dark:border-t-transparent" />
+      <span>Memuat tampilan...</span>
+    </div>
+  </div>
+);
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -134,7 +166,7 @@ const NayakaRouter: React.FC = () => {
         resetKey={`${activeMenu}:${currentUser.id}`}
         onResetToDashboard={() => setActiveMenu('dashboard')}
       >
-        {renderView()}
+        <Suspense fallback={<ViewLoadingFallback />}>{renderView()}</Suspense>
       </ViewErrorBoundary>
       <ToastStack toasts={toasts} onDismiss={dismissToast} onNavigate={setActiveMenu} />
       <ServerReauthModal />
