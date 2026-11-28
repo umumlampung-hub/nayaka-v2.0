@@ -1,14 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import {
   BookOpen,
+  CheckCircle2,
   CheckSquare,
   Copy,
   Database,
+  Eye,
+  EyeOff,
+  Lock,
   Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
+  ShieldCheck,
   Smartphone,
   Trash2,
 } from 'lucide-react';
@@ -42,6 +47,12 @@ export const SettingsAndGuideView: React.FC = () => {
     deleteUnit,
     syncNow,
     isSyncing,
+    gasStatus,
+    serverAuthActive,
+    openReauthModal,
+    saveServerGasConfig,
+    clearServerGasConfig,
+    testServerGasConfig,
     resetDemoData,
     pushToast,
   } = useNayaka();
@@ -50,8 +61,16 @@ export const SettingsAndGuideView: React.FC = () => {
     isAdmin(currentUser) ? 'CONFIG' : 'GUIDE'
   );
 
-  // Settings fields
-  const [gasUrl, setGasUrl] = useState(data.settings.gasWebAppUrl);
+  // Server GAS Vault state (URL tidak pernah disimpan di browser/IndexedDB)
+  const [newGasUrl, setNewGasUrl] = useState('');
+  const [showGasInput, setShowGasInput] = useState(false);
+  const [editingServerGas, setEditingServerGas] = useState(false);
+  const [adminConfirmPass, setAdminConfirmPass] = useState('');
+  const [needAdminPass, setNeedAdminPass] = useState(false);
+  const [gasBusy, setGasBusy] = useState(false);
+  const [gasError, setGasError] = useState('');
+
+  // Settings fields (tersinkron lintas perangkat)
   const [waName, setWaName] = useState(data.settings.waAdminName);
   const [waPhone, setWaPhone] = useState(data.settings.waAdminPhone);
   const [roomsText, setRoomsText] = useState(data.settings.meetingRooms.join('\n'));
@@ -60,7 +79,6 @@ export const SettingsAndGuideView: React.FC = () => {
   const [kopNip, setKopNip] = useState(data.settings.kopSignatoryNip);
 
   useEffect(() => {
-    setGasUrl(data.settings.gasWebAppUrl);
     setWaName(data.settings.waAdminName);
     setWaPhone(data.settings.waAdminPhone);
     setRoomsText(data.settings.meetingRooms.join('\n'));
@@ -68,6 +86,12 @@ export const SettingsAndGuideView: React.FC = () => {
     setKopName(data.settings.kopSignatoryName);
     setKopNip(data.settings.kopSignatoryNip);
   }, [data.settings]);
+
+  useEffect(() => {
+    if (serverAuthActive) {
+      setGasError('');
+    }
+  }, [serverAuthActive]);
 
   // Modal Rekam / Ubah / Hapus Kategori Kegiatan
   const [catModalOpen, setCatModalOpen] = useState(false);
@@ -201,7 +225,7 @@ export const SettingsAndGuideView: React.FC = () => {
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     await updateSettings({
-      gasWebAppUrl: gasUrl.trim(),
+      gasWebAppUrl: '',
       waAdminName: waName.trim(),
       waAdminPhone: waPhone.trim(),
       meetingRooms: roomsText
@@ -214,6 +238,63 @@ export const SettingsAndGuideView: React.FC = () => {
     });
   };
 
+  const handleSaveServerGas = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setGasError('');
+    if (!newGasUrl.trim()) {
+      setGasError('Masukkan URL Web App GAS terlebih dahulu.');
+      return;
+    }
+    setGasBusy(true);
+    try {
+      const res = await saveServerGasConfig(
+        newGasUrl.trim(),
+        adminConfirmPass
+          ? { adminUsername: currentUser?.username || 'admin', adminPassword: adminConfirmPass }
+          : undefined
+      );
+      if (!res.ok) {
+        if (res.requireAdminPassword) {
+          setNeedAdminPass(true);
+        }
+        setGasError(res.error || 'Gagal menyimpan URL GAS ke server.');
+        return;
+      }
+      setNewGasUrl('');
+      setAdminConfirmPass('');
+      setNeedAdminPass(false);
+      setEditingServerGas(false);
+    } finally {
+      setGasBusy(false);
+    }
+  };
+
+  const handleDeleteServerGas = async () => {
+    setGasError('');
+    setGasBusy(true);
+    try {
+      const res = await clearServerGasConfig();
+      if (!res.ok) {
+        setGasError(res.error || 'Gagal menghapus konfigurasi GAS server.');
+      }
+    } finally {
+      setGasBusy(false);
+    }
+  };
+
+  const handleTestServerGas = async () => {
+    setGasError('');
+    setGasBusy(true);
+    try {
+      const res = await testServerGasConfig();
+      if (!res.ok && !res.authRequired) {
+        setGasError(res.error || 'Uji koneksi GAS gagal.');
+      }
+    } finally {
+      setGasBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[#E5EAF1] bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
@@ -222,7 +303,7 @@ export const SettingsAndGuideView: React.FC = () => {
             Pengaturan Sistem, Integrasi Google Sheets & Panduan Setup
           </h1>
           <p className="text-xs text-[#64748B] dark:text-slate-400">
-            Kelola unit organisasi, kategori agenda, ruangan, koneksi GAS, panduan non-programmer & checklist pengujian
+            Kelola unit organisasi, kategori agenda, ruangan, brankas URL GAS terpusat di server, panduan & checklist
           </p>
         </div>
 
@@ -264,28 +345,225 @@ export const SettingsAndGuideView: React.FC = () => {
 
       {tab === 'CONFIG' && adminAccess && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Form Pengaturan Utama */}
-          <form
-            onSubmit={handleSaveSettings}
-            className="space-y-4 rounded-2xl border border-[#E5EAF1] bg-white p-5 text-xs lg:col-span-7 dark:border-slate-800 dark:bg-slate-900"
-          >
-            <h2 className="font-display text-base font-bold text-[#092653] dark:text-white">
-              Koneksi Google Apps Script, WhatsApp Gateway & Kop PDF
-            </h2>
+          <div className="space-y-6 lg:col-span-7">
+            {/* Brankas Koneksi GAS Terpusat di Server */}
+            <div className="space-y-4 rounded-2xl border border-[#E5EAF1] bg-white p-5 text-xs dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#092653] text-[#D9AA43]">
+                    <ShieldCheck className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h2 className="font-display text-base font-bold text-[#092653] dark:text-white">
+                      Sinkronisasi Terpusat Lintas Browser &amp; HP PWA
+                    </h2>
+                    <p className="mt-0.5 text-[11px] text-[#64748B] dark:text-slate-400">
+                      URL GAS disimpan aman di server — tidak pernah dikirim atau disimpan di browser pegawai. Cukup atur 1 kali untuk seluruh perangkat.
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold ${
+                    gasStatus.configured
+                      ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400'
+                      : 'bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300'
+                  }`}
+                >
+                  {gasStatus.configured ? (
+                    <>
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>
+                        {gasStatus.source === 'env'
+                          ? 'Aktif Permanen (Env Server)'
+                          : 'Aktif di Server (Semua Perangkat)'}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="h-3.5 w-3.5" />
+                      <span>Mode Cache Server Bersama</span>
+                    </>
+                  )}
+                </span>
+              </div>
 
-            <div>
-              <label className="mb-1 block font-medium">URL Web App Google Apps Script (gas/Code.gs)</label>
-              <input
-                type="url"
-                value={gasUrl}
-                onChange={(e) => setGasUrl(e.target.value)}
-                placeholder="https://script.google.com/macros/s/.../exec"
-                className="h-10 w-full rounded-xl border border-[#E5EAF1] px-3 font-mono dark:border-slate-700 dark:bg-slate-800"
-              />
-              <p className="mt-1 text-[11px] text-[#64748B] dark:text-slate-400">
-                Kosongkan untuk berjalan penuh di IndexedDB lokal; isi URL Web App GAS agar sinkron otomatis ke Google Spreadsheet & Google Drive.
-              </p>
+              <div className="grid grid-cols-1 gap-2 rounded-xl border border-[#E5EAF1] bg-[#F8FAFC] p-3.5 sm:grid-cols-3 dark:border-slate-800 dark:bg-slate-800/50">
+                <div>
+                  <p className="text-[10px] uppercase tracking-wider text-[#64748B] dark:text-slate-400">Status Endpoint</p>
+                  <p className="mt-0.5 truncate font-mono text-[11px] font-semibold text-[#092653] dark:text-white">
+                    {gasStatus.configured ? gasStatus.maskedUrl : 'Belum dihubungkan ke GAS'}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[10px] uppercase tracking-wider text-[#64748B] dark:text-slate-400">Versi Sinkronisasi Live</p>
+                  <p className="mt-0.5 font-mono text-[11px] font-semibold text-[#092653] dark:text-white">
+                    v{gasStatus.version} · SSE Realtime Aktif
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[10px] uppercase tracking-wider text-[#64748B] dark:text-slate-400">Sinkronisasi Terakhir</p>
+                  <p className="mt-0.5 font-mono text-[11px] font-semibold text-[#092653] dark:text-white">
+                    {gasStatus.lastSyncedAt
+                      ? new Date(gasStatus.lastSyncedAt).toLocaleString('id-ID')
+                      : 'Sinkronisasi server aktif'}
+                  </p>
+                </div>
+              </div>
+
+              {!serverAuthActive && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
+                  <div className="min-w-0 flex-1">
+                    <p className="font-semibold">Sesi server belum aktif pada tab ini</p>
+                    <p className="mt-0.5 text-[11px] opacity-90">
+                      Verifikasi password akun Administrator satu kali agar uji koneksi GAS dan pengiriman perubahan berjalan lancar.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openReauthModal(
+                        'Masukkan password akun Administrator untuk mengaktifkan sesi server & menguji koneksi GAS.',
+                        'test-gas'
+                      )
+                    }
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#092653] px-3 text-[11px] font-semibold text-white hover:bg-[#183D6B]"
+                  >
+                    <Lock className="h-3 w-3 text-[#D9AA43]" />
+                    <span>Verifikasi Sesi Admin</span>
+                  </button>
+                </div>
+              )}
+
+              {gasError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 font-medium text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-300">
+                  {gasError}
+                </div>
+              )}
+
+              {gasStatus.configured && !editingServerGas ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[11px] text-[#64748B] dark:text-slate-400">
+                    {gasStatus.lockedByEnv
+                      ? 'Terkunci oleh variabel lingkungan GAS_WEB_APP_URL di server (aman dari perubahan browser & restart container).'
+                      : 'Tips permanen: Set GAS_WEB_APP_URL di Environment/Secrets server agar tetap tersimpan walau server di-restart.'}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={gasBusy || isSyncing}
+                      onClick={handleTestServerGas}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[#092653] px-3.5 font-semibold text-[#092653] hover:bg-[#F3F5F9] disabled:opacity-50 dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${gasBusy ? 'animate-spin' : ''}`} />
+                      <span>Uji &amp; Tarik Data GAS</span>
+                    </button>
+                    {!gasStatus.lockedByEnv && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingServerGas(true);
+                            setGasError('');
+                          }}
+                          className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[#CBD5E1] px-3 font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200"
+                        >
+                          <Pencil className="h-3.5 w-3.5 text-[#D9AA43]" />
+                          <span>Ganti URL</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={gasBusy}
+                          onClick={handleDeleteServerGas}
+                          className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-red-200 px-3 font-semibold text-red-600 hover:bg-red-50 disabled:opacity-50 dark:border-red-900/50 dark:text-red-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>Putuskan</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                !gasStatus.lockedByEnv && (
+                  <form onSubmit={handleSaveServerGas} className="space-y-3">
+                    <div>
+                      <label className="mb-1 block font-medium">
+                        Tempel URL Web App Google Apps Script (hanya dikirim sekali ke brankas server)
+                      </label>
+                      <div className="relative">
+                        <input
+                          type={showGasInput ? 'url' : 'password'}
+                          value={newGasUrl}
+                          onChange={(e) => setNewGasUrl(e.target.value)}
+                          placeholder="https://script.google.com/macros/s/.../exec"
+                          autoComplete="off"
+                          className="h-10 w-full rounded-xl border border-[#E5EAF1] pl-3 pr-10 font-mono dark:border-slate-700 dark:bg-slate-800"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowGasInput((s) => !s)}
+                          aria-label={showGasInput ? 'Sembunyikan URL' : 'Tampilkan URL'}
+                          className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                        >
+                          {showGasInput ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {(!serverAuthActive || needAdminPass) && (
+                      <div>
+                        <label className="mb-1 block font-medium text-amber-800 dark:text-amber-300">
+                          Konfirmasi Password Administrator (diperlukan karena Anda masuk via mode pratinjau peran / sesi baru)
+                        </label>
+                        <input
+                          type="password"
+                          value={adminConfirmPass}
+                          onChange={(e) => setAdminConfirmPass(e.target.value)}
+                          placeholder="Masukkan password akun Administrator..."
+                          className="h-10 w-full rounded-xl border border-amber-300 bg-amber-50/40 px-3 dark:border-amber-800 dark:bg-slate-800"
+                        />
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      {editingServerGas && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingServerGas(false);
+                            setNewGasUrl('');
+                            setGasError('');
+                          }}
+                          className="h-9 rounded-xl border border-[#E5EAF1] px-3.5 font-semibold text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+                        >
+                          Batal
+                        </button>
+                      )}
+                      <button
+                        type="submit"
+                        disabled={gasBusy}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[#092653] px-4 font-semibold text-white hover:bg-[#183D6B] disabled:opacity-50"
+                      >
+                        <Lock className="h-3.5 w-3.5 text-[#D9AA43]" />
+                        <span>{gasBusy ? 'Menyimpan & Menguji...' : 'Simpan Aman ke Server & Sinkronkan'}</span>
+                      </button>
+                    </div>
+                  </form>
+                )
+              )}
             </div>
+
+            {/* Form Pengaturan Utama */}
+            <form
+              onSubmit={handleSaveSettings}
+              className="space-y-4 rounded-2xl border border-[#E5EAF1] bg-white p-5 text-xs dark:border-slate-800 dark:bg-slate-900"
+            >
+              <h2 className="font-display text-base font-bold text-[#092653] dark:text-white">
+                WhatsApp Gateway, Ruang Rapat &amp; Penandatangan Kop PDF
+              </h2>
+              <p className="text-[11px] text-[#64748B] dark:text-slate-400">
+                Pengaturan di bawah ini otomatis tersinkronisasi ke seluruh browser dan perangkat HP PWA pegawai.
+              </p>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
@@ -363,11 +641,11 @@ export const SettingsAndGuideView: React.FC = () => {
                 <button
                   type="button"
                   disabled={isSyncing}
-                  onClick={() => syncNow('both')}
+                  onClick={() => syncNow('both', { forcePull: true })}
                   className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#092653] px-4 font-semibold text-[#092653] dark:border-slate-600 dark:text-slate-200"
                 >
                   <RefreshCw className={`h-4 w-4 ${isSyncing ? 'animate-spin' : ''}`} />
-                  <span>Uji Sinkronisasi</span>
+                  <span>Sinkronkan Semua Perangkat</span>
                 </button>
                 <button
                   type="submit"
@@ -379,6 +657,7 @@ export const SettingsAndGuideView: React.FC = () => {
               </div>
             </div>
           </form>
+          </div>
 
           {/* Manajemen Dinamis Kategori & Unit Organisasi */}
           <div className="space-y-6 lg:col-span-5">
@@ -558,7 +837,7 @@ export const SettingsAndGuideView: React.FC = () => {
                 Klik tombol biru <strong>Terapkan (Deploy) → Deployment Baru</strong>, pilih jenis <strong>Aplikasi Web (Web App)</strong>, set <em>Jalankan sebagai: Saya</em> dan <em>Yang memiliki akses: Siapa saja (Anyone)</em>, lalu klik <strong>Terapkan</strong>.
               </li>
               <li>
-                Salin <strong>URL Aplikasi Web</strong> (berakhiran <code>/exec</code>), tempelkan ke kolom <em>URL Web App Google Apps Script</em> di tab <strong>Konfigurasi Admin</strong>, klik <strong>Simpan</strong> lalu <strong>Uji Sinkronisasi</strong>.
+                Salin <strong>URL Aplikasi Web</strong> (berakhiran <code>/exec</code>), tempelkan <strong>cukup 1 kali</strong> ke panel <em>Sinkronisasi Terpusat Lintas Browser &amp; HP PWA</em> di tab <strong>Konfigurasi Admin</strong> (atau simpan sebagai Environment Variable <code>GAS_WEB_APP_URL</code> di server). URL dijaga tetap rahasia di server sehingga tidak perlu diatur ulang di browser lain maupun HP PWA.
               </li>
             </ol>
             <button

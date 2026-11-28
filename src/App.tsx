@@ -1,6 +1,7 @@
 import React from 'react';
 import { NayakaProvider, useNayaka } from './context/NayakaContext';
 import { SplashLoader, StartScreen } from './components/auth/StartScreen';
+import { ServerReauthModal } from './components/auth/ServerReauthModal';
 import { AppShell } from './components/layout/AppShell';
 import { ToastStack } from './components/common/ToastStack';
 import { DashboardView } from './components/dashboard/DashboardView';
@@ -136,6 +137,7 @@ const NayakaRouter: React.FC = () => {
         {renderView()}
       </ViewErrorBoundary>
       <ToastStack toasts={toasts} onDismiss={dismissToast} onNavigate={setActiveMenu} />
+      <ServerReauthModal />
     </AppShell>
   );
 };

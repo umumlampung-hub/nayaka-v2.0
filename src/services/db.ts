@@ -652,7 +652,12 @@ export async function loadAllSnapshot(): Promise<NayakaSnapshot> {
     kopSignatoryNip: '19810412 200501 1 002',
   };
 
-  const settings = settingsRows.find((r) => r.key === 'app_settings')?.value ?? defaultSettings;
+  const rawSettings = settingsRows.find((r) => r.key === 'app_settings')?.value;
+  const settings: AppSettings = {
+    ...defaultSettings,
+    ...(rawSettings || {}),
+    gasWebAppUrl: '', // URL GAS dikelola aman di server, tidak disimpan di browser
+  };
 
   return {
     users,
@@ -730,7 +735,27 @@ export async function deleteEntity(
 }
 
 export async function saveAppSettings(settings: AppSettings): Promise<void> {
-  await putInStore('settings', { key: 'app_settings', value: settings });
+  const sanitized: AppSettings = { ...settings, gasWebAppUrl: '' };
+  await putInStore('settings', { key: 'app_settings', value: sanitized });
+}
+
+export async function enqueueSettingsSync(settings: AppSettings): Promise<void> {
+  const entries: Array<{ key: string; value: unknown }> = [
+    { key: 'waAdminName', value: settings.waAdminName },
+    { key: 'waAdminPhone', value: settings.waAdminPhone },
+    { key: 'meetingRooms', value: settings.meetingRooms },
+    { key: 'kopSignatoryTitle', value: settings.kopSignatoryTitle },
+    { key: 'kopSignatoryName', value: settings.kopSignatoryName },
+    { key: 'kopSignatoryNip', value: settings.kopSignatoryNip },
+  ];
+  const queueItems: SyncQueueItem[] = entries.map((record, idx) => ({
+    id: `sq-${Date.now()}-set-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+    type: 'upsert',
+    sheet: 'Settings',
+    record,
+    createdAt: new Date().toISOString(),
+  }));
+  await putManyInStore('syncQueue', queueItems);
 }
 
 export async function clearSyncQueueItems(ids: string[]): Promise<void> {
@@ -765,27 +790,36 @@ export async function replaceAllFromRemote(data: Partial<Record<string, unknown[
       if (normalized.length === 0) continue;
 
       if (store === 'users') {
-        // Pertahankan akun uji coba / demo bawaan agar tidak hilang ketika sheet Users hanya berisi akun baru
         const remoteUsers = normalized as User[];
         const seed = await createInitialSeedDataset();
         const missingDemoUsers = findMissingSeedDemoUsers(remoteUsers, seed.users);
         const existingLocalUsers = await getAllFromStore<User>('users');
+        const localById = new Map<string, User>();
+        existingLocalUsers.forEach((lu) => {
+          const norm = normalizeUser(lu as User & Record<string, unknown>);
+          localById.set(norm.id, norm);
+        });
         const remoteIds = new Set(remoteUsers.map((u) => u.id));
         const remoteUsernames = new Set(remoteUsers.map((u) => u.username.toLowerCase()));
         const seedIds = new Set(seed.users.map((u) => u.id));
-        const preservedLocalDemoUsers = existingLocalUsers
-          .map((u) => normalizeUser(u as User & Record<string, unknown>))
-          .filter(
-            (u) =>
-              seedIds.has(u.id) &&
-              !remoteIds.has(u.id) &&
-              !remoteUsernames.has(u.username.toLowerCase())
-          );
+        const preservedLocalDemoUsers = Array.from(localById.values()).filter(
+          (u) =>
+            seedIds.has(u.id) &&
+            !remoteIds.has(u.id) &&
+            !remoteUsernames.has(u.username.toLowerCase())
+        );
 
         const mergedById = new Map<string, User>();
         missingDemoUsers.forEach((u) => mergedById.set(u.id, u));
         preservedLocalDemoUsers.forEach((u) => mergedById.set(u.id, u));
-        remoteUsers.forEach((u) => mergedById.set(u.id, u));
+        remoteUsers.forEach((u) => {
+          const existingLocal = localById.get(u.id);
+          mergedById.set(u.id, {
+            ...u,
+            passwordHash: u.passwordHash || existingLocal?.passwordHash || '',
+            salt: u.salt || existingLocal?.salt || '',
+          });
+        });
 
         await clearStore('users');
         await putManyInStore('users', Array.from(mergedById.values()));
@@ -794,6 +828,44 @@ export async function replaceAllFromRemote(data: Partial<Record<string, unknown[
         await putManyInStore(store, normalized);
       }
     }
+  }
+
+  // Sinkronkan pengaturan non-rahasia (WhatsApp, Ruang Rapat, Penandatangan PDF)
+  const remoteSettingsRows = data.Settings;
+  if (Array.isArray(remoteSettingsRows) && remoteSettingsRows.length > 0) {
+    const existingRows = await getAllFromStore<{ key: string; value: AppSettings }>('settings');
+    const currentSettings = existingRows.find((r) => r.key === 'app_settings')?.value ?? {
+      gasWebAppUrl: '',
+      waAdminName: 'Dimas Pratama (Admin TURT)',
+      waAdminPhone: '6281270001234',
+      meetingRooms: [
+        'Ruang Rapat Utama Lt. 2',
+        'Ruang Rapat Lantai 1',
+        'Aula Krakatau',
+        'Ruang Rapat Bidang PPA',
+        'Virtual / Zoom Meeting',
+      ],
+      kopSignatoryTitle: 'Kepala Bagian Umum',
+      kopSignatoryName: 'Budi Santoso, S.E., M.Ak.',
+      kopSignatoryNip: '19810412 200501 1 002',
+    };
+    const nextSettings: AppSettings = { ...currentSettings, gasWebAppUrl: '' };
+    for (const row of remoteSettingsRows) {
+      if (!row || typeof row !== 'object') continue;
+      const obj = row as Record<string, unknown>;
+      const k = asString(obj.key);
+      const v = obj.value;
+      if (k === 'waAdminName' && typeof v === 'string' && v.trim()) nextSettings.waAdminName = v.trim();
+      if (k === 'waAdminPhone' && typeof v === 'string' && v.trim()) nextSettings.waAdminPhone = v.trim();
+      if (k === 'kopSignatoryTitle' && typeof v === 'string' && v.trim()) nextSettings.kopSignatoryTitle = v.trim();
+      if (k === 'kopSignatoryName' && typeof v === 'string' && v.trim()) nextSettings.kopSignatoryName = v.trim();
+      if (k === 'kopSignatoryNip' && typeof v === 'string' && v.trim()) nextSettings.kopSignatoryNip = v.trim();
+      if (k === 'meetingRooms') {
+        const rooms = asStringArray(v);
+        if (rooms.length > 0) nextSettings.meetingRooms = rooms;
+      }
+    }
+    await saveAppSettings(nextSettings);
   }
 }
 

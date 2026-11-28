@@ -68,6 +68,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
     quickSwitchUser,
     syncNow,
     isSyncing,
+    serverAuthActive,
   } = useNayaka();
 
   const isOnline = useOnlineStatus();
@@ -386,13 +387,19 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
             {isAdmin(currentUser) && (
               <button
                 type="button"
-                onClick={() => syncNow('both')}
+                onClick={() => syncNow('both', { forcePull: true })}
                 disabled={isSyncing}
-                title="Sinkronkan IndexedDB dengan Google Sheets"
+                title={
+                  data.syncQueue.length > 0 && !serverAuthActive
+                    ? `Verifikasi sesi server untuk mengirim ${data.syncQueue.length} perubahan ke Google Sheets`
+                    : data.syncQueue.length > 0
+                    ? `Sinkronkan ${data.syncQueue.length} perubahan ke server & Google Sheets`
+                    : 'Sinkronkan data terbaru lintas perangkat & Google Sheets'
+                }
                 className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#E5EAF1] bg-white px-2.5 text-xs font-medium text-[#092653] hover:bg-[#F3F5F9] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
               >
                 <RefreshCw className={`h-4 w-4 ${isSyncing ? 'animate-spin text-[#D9AA43]' : 'text-[#183D6B] dark:text-[#D9AA43]'}`} />
-                <span className="hidden lg:inline">Sinkron GAS</span>
+                <span className="hidden lg:inline">Sinkronkan</span>
                 {data.syncQueue.length > 0 && (
                   <span className="tabular-nums rounded bg-[#D9AA43] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#092653]">
                     {data.syncQueue.length}
