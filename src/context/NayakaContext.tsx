@@ -886,10 +886,16 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           try {
             const payload = JSON.parse((evt as MessageEvent).data) as {
               type?: string;
+              sseUnsupported?: boolean;
               version?: number;
               gasConfigured?: boolean;
               lastGasSyncAt?: string | null;
             };
+            if (payload.sseUnsupported) {
+              eventSource?.close();
+              eventSource = null;
+              return;
+            }
             const incomingVer = Number(payload.version || 0);
             if (incomingVer > serverVersionRef.current) {
               serverVersionRef.current = incomingVer;
