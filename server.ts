@@ -524,6 +524,27 @@ function deleteRecordInSharedState(sheet: string, idVal: string): void {
   );
 }
 
+async function safeReadJson<T>(resp: globalThis.Response): Promise<{ ok: boolean; data: T | null; error?: string }> {
+  const raw = await resp.text();
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+    return {
+      ok: false,
+      data: null,
+      error: `Google Apps Script mengembalikan halaman non-JSON (HTTP ${resp.status}). Pastikan Web App GAS di-deploy ulang dengan akses "Siapa saja / Anyone".`,
+    };
+  }
+  try {
+    return { ok: true, data: JSON.parse(trimmed) as T };
+  } catch {
+    return {
+      ok: false,
+      data: null,
+      error: `Respons GAS bukan JSON yang valid (HTTP ${resp.status}).`,
+    };
+  }
+}
+
 async function pullFromGasToServerCache(force = false): Promise<{ ok: boolean; error?: string }> {
   const cfg = resolveEffectiveGasConfig();
   if (!cfg.url) {
@@ -550,12 +571,18 @@ async function pullFromGasToServerCache(force = false): Promise<{ ok: boolean; e
         lastGasError = msg;
         return { ok: false, error: msg };
       }
-      const json = (await resp.json()) as {
+      const parsed = await safeReadJson<{
         ok?: boolean;
         error?: string;
         data?: Record<string, unknown[]>;
-      };
-      if (!json || !json.ok || !json.data || typeof json.data !== 'object') {
+      }>(resp);
+      if (!parsed.ok || !parsed.data) {
+        const msg = parsed.error || 'Respons Google Sheets tidak valid.';
+        lastGasError = msg;
+        return { ok: false, error: msg };
+      }
+      const json = parsed.data;
+      if (!json.ok || !json.data || typeof json.data !== 'object') {
         const msg = json?.error || 'Respons Google Sheets tidak valid.';
         lastGasError = msg;
         return { ok: false, error: msg };
@@ -623,7 +650,13 @@ async function forwardBatchToGas(
   if (!resp.ok) {
     return { ok: false, error: `GAS merespons HTTP ${resp.status}` };
   }
-  const json = (await resp.json()) as { ok?: boolean; processed?: number; error?: string };
+  const parsed = await safeReadJson<{ ok?: boolean; processed?: number; error?: string }>(resp);
+  if (!parsed.ok || !parsed.data) {
+    const errMsg = parsed.error || 'Respons GAS bukan JSON yang valid.';
+    lastGasError = errMsg;
+    return { ok: false, error: errMsg };
+  }
+  const json = parsed.data;
   if (json && json.ok) {
     sharedState.lastGasSyncAt = new Date().toISOString();
     lastGasPullEpochMs = Date.now();
@@ -755,6 +788,7 @@ async function startServer(): Promise<void> {
     }
 
     let adminUsername = req.authUser?.username || 'admin';
+    let issuedToken: string | undefined;
     if (!isVerifiedAdmin) {
       const adminPassword = String(req.body?.adminPassword ?? '');
       const adminIdentifier = String(req.body?.adminUsername ?? 'admin').trim().toLowerCase();
@@ -790,7 +824,8 @@ async function startServer(): Promise<void> {
         nama: adminAcc.nama,
         exp: Date.now() + SESSION_TTL_MS,
       };
-      setSessionCookie(req, res, signSessionToken(payload));
+      issuedToken = signSessionToken(payload);
+      setSessionCookie(req, res, issuedToken);
     }
 
     const currentCfg = resolveEffectiveGasConfig();
@@ -830,6 +865,7 @@ async function startServer(): Promise<void> {
 
     res.json({
       ok: true,
+      token: issuedToken,
       pullOk: pullResult.ok,
       message: pullResult.ok
         ? 'URL GAS tersimpan aman di server dan seluruh data berhasil disinkronkan. Browser & HP PWA kini otomatis terhubung.'
@@ -935,7 +971,8 @@ async function startServer(): Promise<void> {
           base64Data,
         }),
       });
-      const json = (await resp.json()) as { ok?: boolean; url?: string };
+      const parsed = await safeReadJson<{ ok?: boolean; url?: string }>(resp);
+      const json = parsed.data;
       if (json && json.ok && json.url) {
         res.json({ ok: true, url: String(json.url), storedInDrive: true });
         return;

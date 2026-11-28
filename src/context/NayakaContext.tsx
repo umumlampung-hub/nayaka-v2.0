@@ -49,6 +49,7 @@ import {
   fetchServerGasStatus,
   pullSnapshotFromGas,
   pushSyncQueueToGas,
+  safeParseJsonResponse,
   saveServerGasUrl,
   ServerGasStatus,
   testServerGasConnection,
@@ -390,6 +391,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [reauthModalOpen, setReauthModalOpen] = useState(false);
   const [reauthReason, setReauthReason] = useState('');
   const [gasStatus, setGasStatus] = useState<ServerGasStatus>({
+    backendAvailable: true,
     configured: false,
     source: 'none',
     lockedByEnv: false,
@@ -507,7 +509,13 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (typeof navigator === 'undefined' || navigator.onLine) {
         try {
           const [meResp, srvStatus] = await Promise.all([
-            fetch('/api/auth/me', { credentials: 'include' }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+            fetch('/api/auth/me', { credentials: 'include' })
+              .then(async (r) => {
+                if (!r.ok) return null;
+                const parsed = await safeParseJsonResponse<{ authenticated?: boolean; token?: string }>(r);
+                return parsed.isJson ? parsed.data : null;
+              })
+              .catch(() => null),
             fetchServerGasStatus(),
           ]);
           if (active && meResp?.authenticated) {
@@ -756,7 +764,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
         if (canPush && (direction === 'push' || direction === 'both')) {
           if (latest.syncQueue.length > 0) {
-            if (!gasStatus.hasSharedData && !gasStatus.configured) {
+            if (gasStatus.backendAvailable && !gasStatus.hasSharedData && !gasStatus.configured) {
               await bootstrapServerFromSnapshotIfNeeded(latest);
             }
             const res = await pushSyncQueueToGas(latest.settings, latest.syncQueue, authTokenRef.current);
@@ -822,6 +830,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [
       bootstrapServerFromSnapshotIfNeeded,
       currentUser,
+      gasStatus.backendAvailable,
       gasStatus.configured,
       gasStatus.hasSharedData,
       openReauthModal,
@@ -866,7 +875,11 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     // Subscribe ke Server-Sent Events (SSE) agar perubahan dari browser/HP lain masuk secara realtime
     let eventSource: EventSource | null = null;
-    if (typeof EventSource !== 'undefined' && (typeof navigator === 'undefined' || navigator.onLine)) {
+    if (
+      gasStatus.backendAvailable &&
+      typeof EventSource !== 'undefined' &&
+      (typeof navigator === 'undefined' || navigator.onLine)
+    ) {
       try {
         eventSource = new EventSource('/api/sync/events');
         eventSource.addEventListener('sync', (evt) => {
@@ -919,7 +932,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('online', handleOnline);
     };
-  }, [currentUser, gasStatus.configured, isBooting, syncNow]);
+  }, [currentUser, gasStatus.backendAvailable, gasStatus.configured, isBooting, syncNow]);
 
   // AUTH
   const performLogin = useCallback(
@@ -929,7 +942,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       options?: { preserveMenu?: boolean; quietToast?: boolean; requireServer?: boolean }
     ) => {
       const key = usernameOrEmail.trim().toLowerCase();
-      if (typeof navigator === 'undefined' || navigator.onLine) {
+      if (gasStatus.backendAvailable && (typeof navigator === 'undefined' || navigator.onLine)) {
         try {
           const resp = await fetch('/api/auth/login', {
             method: 'POST',
@@ -940,47 +953,51 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             },
             body: JSON.stringify({ usernameOrEmail, password }),
           });
-          const json = await resp.json();
-          if (!resp.ok || !json?.ok) {
-            return { ok: false, error: json?.error || 'Gagal masuk ke sistem.' };
-          }
-          authTokenRef.current = json.token || null;
-          setServerAuthActive(true);
+          const parsed = await safeParseJsonResponse<{ ok?: boolean; token?: string; user?: User; error?: string }>(resp);
+          if (parsed.isJson) {
+            const json = parsed.data;
+            if (!resp.ok || !json?.ok || !json.user) {
+              return { ok: false, error: json?.error || 'Gagal masuk ke sistem.' };
+            }
+            authTokenRef.current = json.token || null;
+            setServerAuthActive(true);
 
-          const serverUser = json.user as User;
-          const localMatch = data.users.find((u) => u.id === serverUser.id);
-          const mergedUser: User = {
-            ...serverUser,
-            passwordHash: localMatch?.passwordHash || '',
-            salt: localMatch?.salt || '',
-          };
-          await upsertEntity('users', mergedUser, false);
-          setCurrentUser(mergedUser);
-          if (!options?.preserveMenu) {
-            setActiveMenu('dashboard');
+            const serverUser = json.user;
+            const localMatch = data.users.find((u) => u.id === serverUser.id);
+            const mergedUser: User = {
+              ...serverUser,
+              passwordHash: localMatch?.passwordHash || '',
+              salt: localMatch?.salt || '',
+            };
+            await upsertEntity('users', mergedUser, false);
+            setCurrentUser(mergedUser);
+            if (!options?.preserveMenu) {
+              setActiveMenu('dashboard');
+            }
+            try {
+              localStorage.setItem(SESSION_KEY, mergedUser.id);
+            } catch {
+              // ignore
+            }
+            if (!options?.quietToast) {
+              pushToast({
+                title: `${getGreetingWib()}, ${mergedUser.nama}`,
+                message: `Masuk sebagai ${mergedUser.jabatan}`,
+                variant: 'success',
+              });
+            }
+            void refreshData();
+            void syncFleetComplianceNotifications(undefined, mergedUser, true);
+            return { ok: true };
           }
-          try {
-            localStorage.setItem(SESSION_KEY, mergedUser.id);
-          } catch {
-            // ignore
-          }
-          if (!options?.quietToast) {
-            pushToast({
-              title: `${getGreetingWib()}, ${mergedUser.nama}`,
-              message: `Masuk sebagai ${mergedUser.jabatan}`,
-              variant: 'success',
-            });
-          }
-          void refreshData();
-          void syncFleetComplianceNotifications(undefined, mergedUser, true);
-          return { ok: true };
+          // Host statis mengembalikan non-JSON/404: lanjutkan verifikasi IndexedDB lokal
         } catch {
           if (options?.requireServer) {
             return { ok: false, error: 'Gagal terhubung ke server untuk verifikasi sesi.' };
           }
           // Fallback ke verifikasi offline jika server tidak terjangkau
         }
-      } else if (options?.requireServer) {
+      } else if (options?.requireServer && gasStatus.backendAvailable) {
         return { ok: false, error: 'Perangkat sedang offline. Sambungkan internet untuk verifikasi server.' };
       }
 
@@ -1016,7 +1033,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       void syncFleetComplianceNotifications(undefined, user, true);
       return { ok: true };
     },
-    [data.users, pushToast, refreshData, syncFleetComplianceNotifications]
+    [data.users, gasStatus.backendAvailable, pushToast, refreshData, syncFleetComplianceNotifications]
   );
 
   const login = useCallback(
@@ -1181,19 +1198,22 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const requestPasswordReset = useCallback(
     async (email: string) => {
       const clean = email.trim().toLowerCase();
-      if (typeof navigator === 'undefined' || navigator.onLine) {
+      if (gasStatus.backendAvailable && (typeof navigator === 'undefined' || navigator.onLine)) {
         try {
           const resp = await fetch('/api/public/user-onboarding', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ action: 'reset-request', email: clean }),
           });
-          const json = await resp.json();
-          if (resp.ok && json?.ok) {
-            return { ok: true, code: json.code };
-          }
-          if (resp.status === 404) {
-            return { ok: false, error: json?.error || 'Email tidak ditemukan dalam database pengguna.' };
+          const parsed = await safeParseJsonResponse<{ ok?: boolean; code?: string; error?: string }>(resp);
+          if (parsed.isJson) {
+            const json = parsed.data;
+            if (resp.ok && json?.ok) {
+              return { ok: true, code: json.code };
+            }
+            if (resp.status === 404) {
+              return { ok: false, error: json?.error || 'Email tidak ditemukan dalam database pengguna.' };
+            }
           }
         } catch {
           // fallback lokal jika offline
@@ -1209,7 +1229,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       await refreshData();
       return { ok: true, code };
     },
-    [data.users, refreshData]
+    [data.users, gasStatus.backendAvailable, refreshData]
   );
 
   const confirmPasswordReset = useCallback(
@@ -1218,19 +1238,22 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (newPassword.length < 6) {
         return { ok: false, error: 'Password baru minimal 6 karakter.' };
       }
-      if (typeof navigator === 'undefined' || navigator.onLine) {
+      if (gasStatus.backendAvailable && (typeof navigator === 'undefined' || navigator.onLine)) {
         try {
           const resp = await fetch('/api/public/user-onboarding', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ action: 'reset-confirm', email: clean, code, newPassword }),
           });
-          const json = await resp.json();
-          if (resp.ok && json?.ok) {
-            await syncNow('pull', { silent: true });
-            return { ok: true };
+          const parsed = await safeParseJsonResponse<{ ok?: boolean; error?: string }>(resp);
+          if (parsed.isJson) {
+            const json = parsed.data;
+            if (resp.ok && json?.ok) {
+              await syncNow('pull', { silent: true });
+              return { ok: true };
+            }
+            return { ok: false, error: json?.error || 'Reset password gagal.' };
           }
-          return { ok: false, error: json?.error || 'Reset password gagal.' };
         } catch {
           // fallback lokal jika offline
         }
@@ -1247,7 +1270,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       await refreshData();
       return { ok: true };
     },
-    [data.users, refreshData, syncNow, writeAudit]
+    [data.users, gasStatus.backendAvailable, refreshData, syncNow, writeAudit]
   );
 
   const updateOwnProfilePhoto = useCallback(
@@ -2893,20 +2916,35 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (!isAdmin(currentUser)) {
         return { ok: false, error: 'Khusus Administrator yang dapat mengatur koneksi GAS.' };
       }
+      if (!gasStatus.backendAvailable && adminCredentials?.adminPassword && currentUser?.salt && currentUser?.passwordHash) {
+        const validLocal = await verifyPassword(
+          adminCredentials.adminPassword,
+          currentUser.salt,
+          currentUser.passwordHash
+        );
+        if (!validLocal) {
+          return { ok: false, error: 'Password Administrator tidak sesuai.', requireAdminPassword: true };
+        }
+      }
       const res = await saveServerGasUrl(gasWebAppUrl, authTokenRef.current, adminCredentials);
       if (res.ok) {
-        setServerAuthActive(true);
+        if (res.token) {
+          authTokenRef.current = res.token;
+          setServerAuthActive(true);
+        } else if (!res.staticFallback) {
+          setServerAuthActive(true);
+        }
         await refreshGasStatus();
-        await syncNow('pull', { silent: true, forcePull: true });
+        await syncNow(res.staticFallback ? 'both' : 'pull', { silent: true, forcePull: true });
         pushToast({
-          title: 'URL GAS Tersimpan di Server',
+          title: res.staticFallback ? 'Koneksi GAS Langsung Aktif' : 'URL GAS Tersimpan di Server',
           message: res.message || 'Seluruh browser & HP PWA kini otomatis terhubung tanpa konfigurasi ulang.',
           variant: 'success',
         });
       }
       return res;
     },
-    [currentUser, pushToast, refreshGasStatus, syncNow]
+    [currentUser, gasStatus.backendAvailable, pushToast, refreshGasStatus, syncNow]
   );
 
   const clearServerGasConfig = useCallback(async () => {
@@ -2938,7 +2976,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (!isAdmin(currentUser)) {
       return { ok: false, error: 'Khusus Administrator.' };
     }
-    if (!serverAuthActive && !authTokenRef.current) {
+    if (gasStatus.backendAvailable && !serverAuthActive && !authTokenRef.current) {
       openReauthModal(
         'Verifikasi password Administrator diperlukan untuk menguji dan menarik data langsung dari Google Apps Script.',
         'test-gas'
@@ -2963,7 +3001,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       await syncNow('pull', { silent: true, forcePull: true });
       pushToast({
         title: 'Koneksi GAS Terverifikasi',
-        message: res.message || 'Data Google Sheets berhasil ditarik ke server.',
+        message: res.message || 'Data Google Sheets berhasil ditarik.',
         variant: 'success',
       });
     } else {
@@ -2974,7 +3012,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
     }
     return res;
-  }, [currentUser, openReauthModal, pushToast, serverAuthActive, syncNow]);
+  }, [currentUser, gasStatus.backendAvailable, openReauthModal, pushToast, serverAuthActive, syncNow]);
 
   const completeServerReauth = useCallback(
     async (password: string) => {

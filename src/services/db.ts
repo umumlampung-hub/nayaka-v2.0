@@ -739,6 +739,28 @@ export async function saveAppSettings(settings: AppSettings): Promise<void> {
   await putInStore('settings', { key: 'app_settings', value: sanitized });
 }
 
+export async function loadStaticGasUrl(): Promise<string> {
+  try {
+    const rows = await getAllFromStore<{ key: string; value: unknown }>('settings');
+    const row = rows.find((r) => r.key === 'static_gas_url');
+    return typeof row?.value === 'string' ? row.value.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+export async function saveStaticGasUrl(url: string): Promise<void> {
+  await putInStore('settings', { key: 'static_gas_url', value: url.trim() });
+}
+
+export async function clearStaticGasUrl(): Promise<void> {
+  try {
+    await deleteFromStore('settings', 'static_gas_url');
+  } catch {
+    // abaikan jika belum ada
+  }
+}
+
 export async function enqueueSettingsSync(settings: AppSettings): Promise<void> {
   const entries: Array<{ key: string; value: unknown }> = [
     { key: 'waAdminName', value: settings.waAdminName },

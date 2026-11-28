@@ -375,13 +375,17 @@ export const SettingsAndGuideView: React.FC = () => {
                       <span>
                         {gasStatus.source === 'env'
                           ? 'Aktif Permanen (Env Server)'
+                          : gasStatus.source === 'static'
+                          ? 'Terhubung Langsung ke GAS'
                           : 'Aktif di Server (Semua Perangkat)'}
                       </span>
                     </>
                   ) : (
                     <>
                       <Lock className="h-3.5 w-3.5" />
-                      <span>Mode Cache Server Bersama</span>
+                      <span>
+                        {gasStatus.backendAvailable ? 'Mode Cache Server Bersama' : 'Mode Preview Statis'}
+                      </span>
                     </>
                   )}
                 </span>
@@ -397,7 +401,9 @@ export const SettingsAndGuideView: React.FC = () => {
                 <div>
                   <p className="text-[10px] uppercase tracking-wider text-[#64748B] dark:text-slate-400">Versi Sinkronisasi Live</p>
                   <p className="mt-0.5 font-mono text-[11px] font-semibold text-[#092653] dark:text-white">
-                    v{gasStatus.version} · SSE Realtime Aktif
+                    {gasStatus.backendAvailable
+                      ? `v${gasStatus.version} · SSE Realtime Aktif`
+                      : 'Mode Statis (Sinkron Langsung GAS)'}
                   </p>
                 </div>
                 <div>
@@ -405,12 +411,21 @@ export const SettingsAndGuideView: React.FC = () => {
                   <p className="mt-0.5 font-mono text-[11px] font-semibold text-[#092653] dark:text-white">
                     {gasStatus.lastSyncedAt
                       ? new Date(gasStatus.lastSyncedAt).toLocaleString('id-ID')
-                      : 'Sinkronisasi server aktif'}
+                      : gasStatus.backendAvailable
+                      ? 'Sinkronisasi server aktif'
+                      : 'Belum disinkronkan'}
                   </p>
                 </div>
               </div>
 
-              {!serverAuthActive && (
+              {!gasStatus.backendAvailable && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-[11px] leading-relaxed text-slate-700 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
+                  <span className="font-semibold text-[#092653] dark:text-white">Info Host Statis:</span>{' '}
+                  Tautan preview statis ini tidak menjalankan server Node.js sehingga brankas server tidak tersedia di sini. Untuk sinkronisasi terpusat lintas browser &amp; HP PWA tanpa input ulang URL, gunakan URL aplikasi server/full-stack atau deploy Cloud Run. Anda tetap dapat menempelkan URL Web App GAS di bawah untuk menyinkronkan antrean lokal secara langsung.
+                </div>
+              )}
+
+              {gasStatus.backendAvailable && !serverAuthActive && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
                   <div className="min-w-0 flex-1">
                     <p className="font-semibold">Sesi server belum aktif pada tab ini</p>
@@ -510,7 +525,7 @@ export const SettingsAndGuideView: React.FC = () => {
                       </div>
                     </div>
 
-                    {(!serverAuthActive || needAdminPass) && (
+                    {((gasStatus.backendAvailable && !serverAuthActive) || needAdminPass) && (
                       <div>
                         <label className="mb-1 block font-medium text-amber-800 dark:text-amber-300">
                           Konfirmasi Password Administrator (diperlukan karena Anda masuk via mode pratinjau peran / sesi baru)
