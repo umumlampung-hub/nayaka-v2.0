@@ -1,0 +1,2680 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActionItem,
+  ActionItemStatus,
+  Agenda,
+  AgendaStatus,
+  AppNotification,
+  AppSettings,
+  AssetAuthority,
+  AuditLogEntry,
+  AvailabilityEntry,
+  AvailabilityKind,
+  AvailabilityStatus,
+  AvailabilitySubjectType,
+  AVAILABILITY_KIND_LABELS,
+  Category,
+  ConflictDetail,
+  Driver,
+  Equipment,
+  FuelLog,
+  FuelType,
+  Handover,
+  LeaderProposalStatus,
+  Loan,
+  LoanType,
+  MaintenanceRecord,
+  MenuViewId,
+  Unit,
+  User,
+  UserRole,
+  UserStatus,
+  Vehicle,
+} from '../types/nayaka';
+import {
+  deleteEntity,
+  initializeAndLoadDb,
+  loadAllSnapshot,
+  markDeletedUserId,
+  NayakaSnapshot,
+  resetDatabaseToSeed,
+  saveAppSettings,
+  upsertEntity,
+  upsertManyEntities,
+} from '../services/db';
+import { detectAgendaConflicts, detectLoanConflicts, findAvailableVehicleAndDriver } from '../services/conflictEngine';
+import { pullSnapshotFromGas, pushSyncQueueToGas, uploadImageToDriveOrDataUrl } from '../services/gasSync';
+import { generateSalt, generateSecretResetCode, hashPassword, uid, verifyPassword } from '../utils/crypto';
+import { addDaysWib, expandDateRange, formatTanggalId, getGreetingWib, nowWibIso, todayWib } from '../utils/dateWib';
+import { buildAllFleetReports } from '../utils/fleetAnalytics';
+import {
+  canAccessMenu,
+  canApproveAvailability,
+  canApproveEquipmentLoan,
+  canApproveLeaderProposal,
+  canApproveLoan,
+  canApproveVehicleLoan,
+  canCancelOwnLoan,
+  canCreateAgenda,
+  canDelegateAgenda,
+  canEditMinutesOrActionItem,
+  canManageDrivers,
+  canManageEquipment,
+  canManageVehicles,
+  canModifyAgenda,
+  canModifyAvailability,
+  canQuickFlagAgenda,
+  canRecordFuel,
+  canSubmitAvailability,
+  canSubmitLoan,
+  canUpdateActionItemStatus,
+  isActionItemInUnitScope,
+  isAdmin,
+  isGuest,
+} from '../utils/rbac';
+import { ToastItem } from '../components/common/ToastStack';
+
+const SESSION_KEY = 'nayaka_active_user_id';
+const THEME_KEY = 'nayaka_theme_mode';
+const AUTO_PULL_INTERVAL_MS = 4 * 60 * 1000; // 4 menit (sinkronisasi berkala foreground)
+const AUTO_PUSH_DEBOUNCE_MS = 3000; // 3 detik setelah ada perubahan lokal
+const RESUME_MIN_STALE_MS = 90 * 1000; // 90 detik jeda minimum saat kembali ke aplikasi
+
+export interface IntegratedVehicleAllocation {
+  vehicleId: string;
+  driverId?: string;
+  tujuanDaerah?: string;
+  alasanPenggunaan?: string;
+  jumlahPenumpang?: number;
+}
+
+export interface SaveAgendaPayload {
+  id?: string;
+  tanggalMulai: string;
+  tanggalSelesai?: string;
+  waktuMulai: string;
+  waktuSelesai: string;
+  judul: string;
+  kategoriId: string;
+  pimpinanIds: string[];
+  unitId: string;
+  lokasi: string;
+  tautanMeeting: string;
+  tautanMateri: string;
+  prioritas: Agenda['prioritas'];
+  statusUsulanPimpinan: LeaderProposalStatus;
+  catatanSekretaris: string;
+  butuhMobilDinas: boolean;
+  alokasiMobil?: IntegratedVehicleAllocation;
+  alasanKoreksi?: string;
+}
+
+export interface SaveLoanPayload {
+  tanggalMulai: string;
+  tanggalSelesai?: string;
+  waktuMulai: string;
+  waktuSelesai: string;
+  jenisPeminjaman: LoanType;
+  tujuanDaerah: string;
+  alasanPenggunaan: string;
+  jumlahPenumpang: number;
+  vehicleId?: string;
+  equipmentIds: string[];
+  usulanDriverId?: string;
+}
+
+export interface SaveFuelLogPayload {
+  vehicleId: string;
+  tanggal: string;
+  jam: string;
+  odometerKm: number;
+  jenisBbm: FuelType;
+  liter: number;
+  nominalBiaya: number;
+  spbu: string;
+  driverId?: string;
+  catatan: string;
+  fotoFile?: File | null;
+}
+
+export type SaveMaintenancePayload = Omit<MaintenanceRecord, 'id' | 'dicatatOleh'> & {
+  id?: string;
+  newStnkJatuhTempo?: string;
+};
+
+export interface SaveAvailabilityPayload {
+  id?: string;
+  subjekTipe: AvailabilitySubjectType;
+  userId?: string;
+  driverId?: string;
+  subjekNama: string;
+  unitId: string;
+  jabatan: string;
+  jenis: AvailabilityKind;
+  tanggalMulai: string;
+  tanggalSelesai: string;
+  sepanjangHari: boolean;
+  waktuMulai?: string;
+  waktuSelesai?: string;
+  tujuanAtauKeterangan: string;
+  nomorSuratTugas?: string;
+  penggantiNama?: string;
+  status?: AvailabilityStatus;
+}
+
+interface NayakaContextValue {
+  isBooting: boolean;
+  isDark: boolean;
+  toggleTheme: () => void;
+  currentUser: User | null;
+  activeMenu: MenuViewId;
+  setActiveMenu: (menu: MenuViewId) => void;
+  globalSearch: string;
+  setGlobalSearch: (q: string) => void;
+  data: NayakaSnapshot;
+  toasts: ToastItem[];
+  dismissToast: (id: string) => void;
+  pushToast: (toast: Omit<ToastItem, 'id'>) => void;
+  isSyncing: boolean;
+  syncNow: (direction?: 'push' | 'pull' | 'both', options?: { silent?: boolean }) => Promise<void>;
+
+  // Auth
+  login: (usernameOrEmail: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  enterAsGuest: () => void;
+  quickSwitchUser: (userId: string) => void;
+  logout: () => void;
+  registerUser: (input: {
+    nama: string;
+    username: string;
+    email: string;
+    unitId: string;
+    jabatan: string;
+    noHp: string;
+    password: string;
+    fotoFile?: File | null;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  requestPasswordReset: (email: string) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  confirmPasswordReset: (email: string, code: string, newPassword: string) => Promise<{ ok: boolean; error?: string }>;
+  updateOwnProfilePhoto: (file: File) => Promise<{ ok: boolean; error?: string }>;
+  changeOwnPassword: (currentPassword: string, newPassword: string) => Promise<{ ok: boolean; error?: string }>;
+
+  // Agendas & Executive Features
+  saveAgenda: (payload: SaveAgendaPayload) => Promise<{ ok: boolean; conflicts?: ConflictDetail[]; error?: string; createdIds?: string[] }>;
+  quickFlagAgenda: (agendaId: string, status: AgendaStatus, reason?: string) => Promise<void>;
+  duplicateAgendaNextDay: (agendaId: string) => Promise<{ ok: boolean; error?: string; conflicts?: ConflictDetail[] }>;
+  deleteAgenda: (agendaId: string, reason?: string) => Promise<void>;
+  decideLeaderProposal: (agendaId: string, decision: Exclude<LeaderProposalStatus, 'TIDAK_PERLU' | 'USULAN'>, note: string) => Promise<void>;
+  delegateAgenda: (
+    agendaId: string,
+    payload: { delegatedToUserId?: string; delegatedToName: string; delegationNote: string }
+  ) => Promise<void>;
+  saveAgendaMinutes: (agendaId: string, notulensi: string) => Promise<void>;
+  saveActionItem: (payload: {
+    id?: string;
+    agendaId: string;
+    judulTugas: string;
+    picUserId?: string;
+    picNama: string;
+    unitId: string;
+    tenggat: string;
+    status: ActionItemStatus;
+    catatan: string;
+  }) => Promise<void>;
+  deleteActionItem: (actionItemId: string) => Promise<void>;
+
+  // Availability (Dinas Luar / Cuti / Diklat / Izin)
+  saveAvailability: (payload: SaveAvailabilityPayload) => Promise<{ ok: boolean; error?: string }>;
+  decideAvailability: (id: string, decision: 'DISETUJUI' | 'DITOLAK', note?: string) => Promise<{ ok: boolean; error?: string }>;
+  deleteAvailability: (id: string) => Promise<void>;
+
+  // Loans, Handovers, Maintenance
+  submitLoan: (payload: SaveLoanPayload) => Promise<{ ok: boolean; conflicts?: ConflictDetail[]; error?: string; createdLoans?: Loan[] }>;
+  approveOrRejectLoan: (
+    loanId: string,
+    decision: 'DISETUJUI' | 'DITOLAK',
+    updates: { vehicleId?: string; equipmentIds?: string[]; driverId?: string; catatanApproval: string }
+  ) => Promise<{ ok: boolean; error?: string; conflicts?: ConflictDetail[] }>;
+  cancelLoan: (loanId: string) => Promise<void>;
+  recordDriverStartTrip: (loanId: string, odometerAwal: number, kondisiAwal: string) => Promise<void>;
+  recordDriverCompleteTrip: (
+    loanId: string,
+    odometerAkhir: number,
+    kondisiAkhir: string,
+    kendala: string,
+    fotoFile?: File | null
+  ) => Promise<void>;
+  recordEquipmentHandover: (loanId: string, mode: 'SERAH' | 'KEMBALI', kondisi: string, kendala?: string) => Promise<void>;
+  saveMaintenance: (record: SaveMaintenancePayload) => Promise<void>;
+  saveFuelLog: (payload: SaveFuelLogPayload) => Promise<{ ok: boolean; error?: string }>;
+  deleteFuelLog: (id: string) => Promise<void>;
+
+  // Master Data & Admin
+  saveVehicle: (vehicle: Omit<Vehicle, 'id'> & { id?: string }) => Promise<void>;
+  deleteVehicle: (id: string) => Promise<void>;
+  saveEquipment: (eq: Omit<Equipment, 'id'> & { id?: string }) => Promise<void>;
+  deleteEquipment: (id: string) => Promise<void>;
+  saveDriver: (driver: Omit<Driver, 'id'> & { id?: string }) => Promise<void>;
+  deleteDriver: (id: string) => Promise<void>;
+  updateUserAdmin: (userId: string, patch: { role?: UserRole; unitId?: string; kewenanganAset?: AssetAuthority; status?: UserStatus; alasan?: string }) => Promise<void>;
+  adminCreateUser: (input: {
+    nama: string;
+    username: string;
+    email: string;
+    unitId: string;
+    role: UserRole;
+    kewenanganAset: AssetAuthority;
+    jabatan: string;
+    noHp: string;
+    status: UserStatus;
+    password: string;
+    fotoFile?: File | null;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  adminUpdateUserProfile: (
+    userId: string,
+    input: {
+      nama: string;
+      username: string;
+      email: string;
+      unitId: string;
+      role: UserRole;
+      kewenanganAset: AssetAuthority;
+      jabatan: string;
+      noHp: string;
+      status: UserStatus;
+      newPassword?: string;
+      fotoFile?: File | null;
+      removePhoto?: boolean;
+    }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  deleteUserAdmin: (userId: string) => Promise<{ ok: boolean; error?: string }>;
+  saveUnit: (unit: Omit<Unit, 'id'> & { id?: string }) => Promise<void>;
+  deleteUnit: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  saveCategory: (category: Omit<Category, 'id'> & { id?: string }) => Promise<void>;
+  deleteCategory: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  resetDemoData: () => Promise<void>;
+
+  // Notifications
+  markNotificationRead: (id: string) => Promise<void>;
+  markAllNotificationsRead: () => Promise<void>;
+  unreadNotificationsCount: number;
+}
+
+const NayakaContext = createContext<NayakaContextValue | null>(null);
+
+function createGuestUser(): User {
+  return {
+    id: 'usr-tamu',
+    username: 'tamu',
+    nama: 'Sekelik',
+    email: '',
+    passwordHash: '',
+    salt: '',
+    role: 'TAMU',
+    unitId: 'unit-umum',
+    kewenanganAset: 'NONE',
+    jabatan: 'Akses Tamu (Hanya-Baca)',
+    noHp: '',
+    fotoUrl: '',
+    status: 'AKTIF',
+    createdAt: nowWibIso(),
+  };
+}
+
+export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [isBooting, setIsBooting] = useState(true);
+  const [isDark, setIsDark] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(THEME_KEY) === 'dark';
+    } catch {
+      return false;
+    }
+  });
+  const [data, setData] = useState<NayakaSnapshot>({
+    users: [],
+    units: [],
+    categories: [],
+    agendas: [],
+    vehicles: [],
+    equipment: [],
+    drivers: [],
+    loans: [],
+    handovers: [],
+    maintenance: [],
+    fuelLogs: [],
+    actionItems: [],
+    availabilities: [],
+    notifications: [],
+    auditLogs: [],
+    settings: {
+      gasWebAppUrl: '',
+      waAdminName: 'Admin TURT',
+      waAdminPhone: '6281270001234',
+      meetingRooms: [],
+      kopSignatoryTitle: 'Kepala Bagian Umum',
+      kopSignatoryName: 'Budi Santoso, S.E., M.Ak.',
+      kopSignatoryNip: '19810412 200501 1 002',
+    },
+    syncQueue: [],
+  });
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [activeMenu, setActiveMenu] = useState<MenuViewId>('dashboard');
+  const [globalSearch, setGlobalSearch] = useState('');
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const syncInFlightRef = useRef(false);
+  const lastPullAtRef = useRef<number>(0);
+  const syncQueueLenRef = useRef<number>(0);
+
+  useEffect(() => {
+    syncQueueLenRef.current = data.syncQueue.length;
+  }, [data.syncQueue.length]);
+
+  // Sinkronisasi class .dark pada <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (isDark) {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      localStorage.setItem(THEME_KEY, isDark ? 'dark' : 'light');
+    } catch {
+      // Abaikan error penyimpanan tema
+    }
+  }, [isDark]);
+
+  const toggleTheme = useCallback(() => setIsDark((prev) => !prev), []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback((toast: Omit<ToastItem, 'id'>) => {
+    const id = uid('toast');
+    setToasts((prev) => [{ ...toast, id }, ...prev].slice(0, 4));
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 6000);
+  }, []);
+
+  const refreshData = useCallback(async () => {
+    const snap = await loadAllSnapshot();
+    setData(snap);
+    setCurrentUser((prev) => {
+      if (!prev || prev.id === 'usr-tamu') return prev;
+      const updated = snap.users.find((u) => u.id === prev.id && u.status === 'AKTIF');
+      return updated ?? prev;
+    });
+    return snap;
+  }, []);
+
+  // Boot splash screen + inisialisasi IndexedDB
+  useEffect(() => {
+    let active = true;
+    const boot = async () => {
+      const start = Date.now();
+      const snap = await initializeAndLoadDb();
+      const elapsed = Date.now() - start;
+      if (elapsed < 750) {
+        await new Promise((r) => setTimeout(r, 750 - elapsed));
+      }
+      if (!active) return;
+      if (snap.settings.lastSyncedAt) {
+        const parsed = Date.parse(snap.settings.lastSyncedAt);
+        if (!Number.isNaN(parsed)) {
+          lastPullAtRef.current = parsed;
+        }
+      }
+      setData(snap);
+
+      let resolvedUser: User | null = null;
+      try {
+        const savedUserId = localStorage.getItem(SESSION_KEY);
+        if (savedUserId) {
+          const found = snap.users.find((u) => u.id === savedUserId && u.status === 'AKTIF');
+          if (found) resolvedUser = found;
+        }
+      } catch {
+        // Abaikan jika storage diblokir
+      }
+      const activeUser = resolvedUser ?? createGuestUser();
+      setCurrentUser(activeUser);
+      setIsBooting(false);
+      if (resolvedUser && !isGuest(resolvedUser)) {
+        void syncFleetComplianceNotifications(snap, resolvedUser, true);
+      }
+    };
+    boot();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const writeAudit = useCallback(
+    async (aksi: string, entitas: string, recordId: string, detailPerubahan: string, alasan = '') => {
+      const actor = currentUser;
+      const entry: AuditLogEntry = {
+        id: uid('aud'),
+        timestamp: nowWibIso(),
+        userId: actor?.id ?? 'system',
+        userNama: actor?.nama ?? 'Sistem',
+        role: actor?.role ?? 'ADMIN',
+        aksi,
+        entitas,
+        recordId,
+        alasan,
+        detailPerubahan,
+      };
+      await upsertEntity('auditLogs', entry);
+    },
+    [currentUser]
+  );
+
+  const createNotification = useCallback(
+    async (notif: Omit<AppNotification, 'id' | 'isRead' | 'createdAt'>) => {
+      const record: AppNotification = {
+        ...notif,
+        id: uid('ntf'),
+        isRead: false,
+        createdAt: nowWibIso(),
+      };
+      await upsertEntity('notifications', record);
+      pushToast({
+        title: notif.judul,
+        message: notif.pesan,
+        variant: notif.tipe === 'BENTROK' ? 'warning' : 'info',
+        targetTab: notif.targetTab,
+      });
+    },
+    [pushToast]
+  );
+
+  const syncFleetComplianceNotifications = useCallback(
+    async (snapOverride?: NayakaSnapshot, actorOverride?: User | null, showToast = false) => {
+      const actor = actorOverride === undefined ? currentUser : actorOverride;
+      if (!actor || isGuest(actor)) return;
+
+      const snap = snapOverride ?? (await loadAllSnapshot());
+      const reports = buildAllFleetReports(
+        snap.vehicles,
+        snap.fuelLogs,
+        snap.maintenance,
+        snap.loans,
+        snap.handovers
+      );
+
+      const existingKeys = new Set(
+        snap.notifications.map((n) => n.targetRecordId).filter((k): k is string => Boolean(k))
+      );
+
+      const newNotifs: AppNotification[] = [];
+      const createdAt = nowWibIso();
+
+      reports.forEach((rep) => {
+        const v = rep.vehicle;
+        if (rep.serviceStatus === 'TERLAMBAT' || rep.serviceStatus === 'MENDEKATI') {
+          const key = `srv-${v.id}-${rep.nextServiceKm}-${rep.serviceStatus}`;
+          if (!existingKeys.has(key)) {
+            existingKeys.add(key);
+            const isOver = rep.serviceStatus === 'TERLAMBAT';
+            newNotifs.push({
+              id: uid('ntf'),
+              targetRole: 'PENGELOLA_ASET',
+              judul: isOver
+                ? `Batas Servis Berkala Terlampaui (${v.nopol})`
+                : `Mendekati Batas Servis Berkala (${v.nopol})`,
+              pesan: isOver
+                ? `${v.nama} (${v.nopol}) mencapai ${rep.currentOdometerKm.toLocaleString('id-ID')} km (batas servis ${rep.nextServiceKm.toLocaleString('id-ID')} km, interval ${rep.intervalServisKm.toLocaleString('id-ID')} km). Segera jadwalkan servis berkala.`
+                : `${v.nama} (${v.nopol}) berada di ${rep.currentOdometerKm.toLocaleString('id-ID')} km — tersisa ${Math.max(0, rep.kmRemainingToService).toLocaleString('id-ID')} km menuju servis ${rep.nextServiceKm.toLocaleString('id-ID')} km.`,
+              tipe: 'SISTEM',
+              targetTab: 'peminjaman',
+              targetRecordId: key,
+              isRead: false,
+              createdAt,
+            });
+          }
+        }
+
+        if (rep.stnkStatus === 'TERLAMBAT' || rep.stnkStatus === 'SEGERA') {
+          const key = `stnk-${v.id}-${rep.stnkJatuhTempo ?? 'none'}-${rep.stnkStatus}`;
+          if (!existingKeys.has(key)) {
+            existingKeys.add(key);
+            const isExpired = rep.stnkStatus === 'TERLAMBAT';
+            const tglLabel = rep.stnkJatuhTempo ? formatTanggalId(rep.stnkJatuhTempo) : '-';
+            newNotifs.push({
+              id: uid('ntf'),
+              targetRole: 'PENGELOLA_ASET',
+              judul: isExpired
+                ? `Pajak / STNK Jatuh Tempo (${v.nopol})`
+                : `Pajak / STNK Segera Jatuh Tempo (${v.nopol})`,
+              pesan: isExpired
+                ? `STNK ${v.nama} (${v.nopol}) melewati jatuh tempo ${tglLabel} (${Math.abs(rep.stnkDaysRemaining ?? 0)} hari). Segera lakukan perpanjangan.`
+                : `STNK ${v.nama} (${v.nopol}) akan jatuh tempo pada ${tglLabel} (tersisa ${rep.stnkDaysRemaining ?? 0} hari).`,
+              tipe: 'SISTEM',
+              targetTab: 'peminjaman',
+              targetRecordId: key,
+              isRead: false,
+              createdAt,
+            });
+          }
+        }
+      });
+
+      if (newNotifs.length > 0) {
+        await upsertManyEntities('notifications', newNotifs);
+        const latest = await loadAllSnapshot();
+        setData(latest);
+        if (showToast && (actor.role === 'ADMIN' || actor.role === 'PENGELOLA_ASET')) {
+          pushToast({
+            title: `${newNotifs.length} Peringatan Armada`,
+            message: newNotifs[0].pesan,
+            variant: 'warning',
+            targetTab: 'peminjaman',
+          });
+        }
+      }
+    },
+    [currentUser, pushToast]
+  );
+
+  const navigateMenu = useCallback(
+    (menu: MenuViewId) => {
+      if (currentUser && !canAccessMenu(currentUser, menu)) {
+        setActiveMenu('dashboard');
+        return;
+      }
+      setActiveMenu(menu);
+    },
+    [currentUser]
+  );
+
+  const syncNow = useCallback(
+    async (direction: 'push' | 'pull' | 'both' = 'both', options?: { silent?: boolean }) => {
+      const silent = options?.silent ?? false;
+      const guestMode = isGuest(currentUser);
+      const canPush = !!currentUser && !guestMode;
+      if (!canPush && direction === 'push') return;
+
+      const latest = await loadAllSnapshot();
+      if (!latest.settings.gasWebAppUrl) {
+        if (!silent && canPush) {
+          const admin = isAdmin(currentUser);
+          pushToast({
+            title: 'URL GAS Belum Diatur',
+            message: admin
+              ? 'Data aman di IndexedDB lokal. Isi URL Web App GAS di menu Pengaturan untuk sinkronisasi Google Sheets.'
+              : 'Data aman di IndexedDB lokal. Hubungi Administrator untuk mengatur URL Web App GAS.',
+            variant: 'info',
+            targetTab: admin ? 'pengaturan' : undefined,
+          });
+        }
+        return;
+      }
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        if (!silent && canPush) {
+          pushToast({
+            title: 'Perangkat Sedang Offline',
+            message: 'Perubahan tersimpan di IndexedDB lokal dan akan dikirim otomatis saat koneksi kembali.',
+            variant: 'warning',
+          });
+        }
+        return;
+      }
+
+      if (syncInFlightRef.current) return;
+      syncInFlightRef.current = true;
+      setIsSyncing(true);
+
+      try {
+        let pushFailed = false;
+
+        if (canPush && (direction === 'push' || direction === 'both')) {
+          if (latest.syncQueue.length > 0) {
+            const res = await pushSyncQueueToGas(latest.settings, latest.syncQueue);
+            if (!res.ok) {
+              pushFailed = true;
+              if (!silent) {
+                pushToast({ title: 'Sinkronisasi Kirim Gagal', message: res.message, variant: 'warning' });
+              }
+            } else if ((res.pushedCount ?? 0) > 0 && !silent) {
+              pushToast({ title: 'Tersinkronisasi', message: res.message, variant: 'success' });
+            }
+          }
+        }
+
+        // Jangan tarik & timpa data lokal jika masih ada antrean lokal yang gagal terkirim
+        if (!pushFailed && (direction === 'pull' || direction === 'both')) {
+          const postPush = await loadAllSnapshot();
+          if (postPush.syncQueue.length === 0) {
+            const pullRes = await pullSnapshotFromGas(latest.settings);
+            if (pullRes.ok) {
+              lastPullAtRef.current = Date.now();
+              const updatedSettings: AppSettings = { ...latest.settings, lastSyncedAt: nowWibIso() };
+              await saveAppSettings(updatedSettings);
+              if (!silent) {
+                pushToast({ title: 'Sinkronisasi Selesai', message: pullRes.message, variant: 'success' });
+              }
+            } else if (!silent && canPush) {
+              pushToast({ title: 'Tarik Data GAS Gagal', message: pullRes.message, variant: 'warning' });
+            }
+          }
+        }
+
+        await refreshData();
+      } finally {
+        syncInFlightRef.current = false;
+        setIsSyncing(false);
+      }
+    },
+    [currentUser, pushToast, refreshData]
+  );
+
+  // Kombinasi Sinkronisasi 2a: Auto-push (debounce 3 detik) saat ada perubahan lokal di syncQueue
+  useEffect(() => {
+    if (isBooting || !currentUser || isGuest(currentUser)) return;
+    if (!data.settings.gasWebAppUrl || data.syncQueue.length === 0) return;
+
+    const timer = window.setTimeout(() => {
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        void syncNow('push', { silent: true });
+      }
+    }, AUTO_PUSH_DEBOUNCE_MS);
+
+    return () => window.clearTimeout(timer);
+  }, [currentUser, data.settings.gasWebAppUrl, data.syncQueue.length, isBooting, syncNow]);
+
+  // Kombinasi Sinkronisasi 1 & 2b: Pull berkala 4 menit (foreground) + saat resume/online
+  useEffect(() => {
+    if (isBooting || !data.settings.gasWebAppUrl) return;
+
+    const canPush = !!currentUser && !isGuest(currentUser);
+    const runContextualSync = (forcePullIfStale: boolean) => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      if (document.visibilityState !== 'visible') return;
+
+      const hasPending = canPush && syncQueueLenRef.current > 0;
+      const isStale = Date.now() - lastPullAtRef.current >= RESUME_MIN_STALE_MS;
+
+      if (hasPending) {
+        void syncNow(isStale ? 'both' : 'push', { silent: true });
+      } else if (forcePullIfStale && isStale) {
+        void syncNow('pull', { silent: true });
+      }
+    };
+
+    // Sinkronisasi awal sesaat setelah boot selesai jika data sudah cukup lama / belum pernah sinkron
+    const bootTimer = window.setTimeout(() => {
+      runContextualSync(true);
+    }, 1200);
+
+    // Interval berkala setiap 4 menit hanya saat aplikasi aktif di foreground
+    const intervalId = window.setInterval(() => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      if (document.visibilityState !== 'visible') return;
+      void syncNow(canPush ? 'both' : 'pull', { silent: true });
+    }, AUTO_PULL_INTERVAL_MS);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        runContextualSync(true);
+      }
+    };
+
+    const handleOnline = () => {
+      runContextualSync(true);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      window.clearTimeout(bootTimer);
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [currentUser, data.settings.gasWebAppUrl, isBooting, syncNow]);
+
+  // AUTH
+  const login = useCallback(
+    async (usernameOrEmail: string, password: string) => {
+      const key = usernameOrEmail.trim().toLowerCase();
+      const user = data.users.find(
+        (u) => u.username.toLowerCase() === key || u.email.toLowerCase() === key
+      );
+      if (!user) return { ok: false, error: 'Akun tidak ditemukan.' };
+      if (user.status === 'PENDING') {
+        return { ok: false, error: 'Akun Anda masih menunggu persetujuan Administrator.' };
+      }
+      if (user.status === 'NONAKTIF') {
+        return { ok: false, error: 'Akun Anda dinonaktifkan. Hubungi Administrator.' };
+      }
+      const valid = await verifyPassword(password, user.salt, user.passwordHash);
+      if (!valid) return { ok: false, error: 'Password tidak sesuai.' };
+
+      setCurrentUser(user);
+      setActiveMenu('dashboard');
+      try {
+        localStorage.setItem(SESSION_KEY, user.id);
+      } catch {
+        // ignore
+      }
+      pushToast({
+        title: `${getGreetingWib()}, ${user.nama}`,
+        message: `Masuk sebagai ${user.jabatan}`,
+        variant: 'success',
+      });
+      void syncFleetComplianceNotifications(undefined, user, true);
+      return { ok: true };
+    },
+    [data.users, pushToast, syncFleetComplianceNotifications]
+  );
+
+  const enterAsGuest = useCallback(() => {
+    setCurrentUser(createGuestUser());
+    setActiveMenu('dashboard');
+    try {
+      localStorage.removeItem(SESSION_KEY);
+    } catch {
+      // ignore
+    }
+    pushToast({
+      title: 'Mode Tamu Aktif',
+      message: 'Akses langsung ke Dashboard, Kalender Pimpinan, dan Analitik Beban Waktu.',
+      variant: 'info',
+    });
+  }, [pushToast]);
+
+  const quickSwitchUser = useCallback(
+    (userId: string) => {
+      const found = data.users.find((u) => u.id === userId && u.status === 'AKTIF');
+      if (!found) return;
+      setCurrentUser(found);
+      setActiveMenu('dashboard');
+      try {
+        localStorage.setItem(SESSION_KEY, found.id);
+      } catch {
+        // ignore
+      }
+      pushToast({
+        title: `Beralih Akun: ${found.nama}`,
+        message: `Peran aktif: ${found.jabatan}`,
+        variant: 'info',
+      });
+      void syncFleetComplianceNotifications(undefined, found, true);
+    },
+    [data.users, pushToast, syncFleetComplianceNotifications]
+  );
+
+  const logout = useCallback(() => {
+    setCurrentUser(createGuestUser());
+    setActiveMenu('dashboard');
+    try {
+      localStorage.removeItem(SESSION_KEY);
+    } catch {
+      // ignore
+    }
+    pushToast({
+      title: 'Keluar dari Akun',
+      message: 'Anda kini berada pada Dashboard mode Tamu (Hanya-Baca).',
+      variant: 'info',
+    });
+  }, [pushToast]);
+
+  const registerUser = useCallback(
+    async (input: {
+      nama: string;
+      username: string;
+      email: string;
+      unitId: string;
+      jabatan: string;
+      noHp: string;
+      password: string;
+      fotoFile?: File | null;
+    }) => {
+      const cleanEmail = input.email.trim().toLowerCase();
+      const cleanUser = input.username.trim().toLowerCase();
+      if (!cleanUser || !cleanEmail || !input.nama.trim() || input.password.length < 6) {
+        return { ok: false, error: 'Lengkapi seluruh data (password minimal 6 karakter).' };
+      }
+      if (data.users.some((u) => u.username.toLowerCase() === cleanUser || u.email.toLowerCase() === cleanEmail)) {
+        return { ok: false, error: 'Username atau email sudah terdaftar.' };
+      }
+
+      let fotoUrl = '';
+      if (input.fotoFile) {
+        const uploaded = await uploadImageToDriveOrDataUrl(input.fotoFile, data.settings, {
+          maxDim: 640,
+          quality: 0.84,
+        });
+        fotoUrl = uploaded.url;
+      }
+
+      const salt = generateSalt();
+      const passwordHash = await hashPassword(input.password, salt);
+      const newUser: User = {
+        id: uid('usr'),
+        username: cleanUser,
+        nama: input.nama.trim(),
+        email: cleanEmail,
+        passwordHash,
+        salt,
+        role: 'PEGAWAI',
+        unitId: input.unitId,
+        kewenanganAset: 'NONE',
+        jabatan: input.jabatan.trim() || 'Pegawai',
+        noHp: input.noHp.trim(),
+        fotoUrl,
+        status: 'PENDING',
+        createdAt: nowWibIso(),
+      };
+
+      await upsertEntity('users', newUser);
+      await createNotification({
+        targetRole: 'ADMIN',
+        judul: 'Pendaftaran Akun Baru',
+        pesan: `${newUser.nama} mendaftar dan menunggu persetujuan role oleh Admin.`,
+        tipe: 'SISTEM',
+        targetTab: 'kelola-user',
+        targetRecordId: newUser.id,
+      });
+      await refreshData();
+      return { ok: true };
+    },
+    [createNotification, data.settings, data.users, refreshData]
+  );
+
+  const requestPasswordReset = useCallback(
+    async (email: string) => {
+      const clean = email.trim().toLowerCase();
+      const target = data.users.find((u) => u.email.toLowerCase() === clean);
+      if (!target) {
+        return { ok: false, error: 'Email tidak ditemukan dalam database pengguna.' };
+      }
+      const code = generateSecretResetCode();
+      await upsertEntity('users', { ...target, resetCode: code });
+      await refreshData();
+      return { ok: true, code };
+    },
+    [data.users, refreshData]
+  );
+
+  const confirmPasswordReset = useCallback(
+    async (email: string, code: string, newPassword: string) => {
+      const clean = email.trim().toLowerCase();
+      const target = data.users.find((u) => u.email.toLowerCase() === clean);
+      if (!target || !target.resetCode || target.resetCode !== code.trim()) {
+        return { ok: false, error: 'Kode rahasia tidak cocok atau kedaluwarsa.' };
+      }
+      if (newPassword.length < 6) {
+        return { ok: false, error: 'Password baru minimal 6 karakter.' };
+      }
+      const salt = generateSalt();
+      const passwordHash = await hashPassword(newPassword, salt);
+      await upsertEntity('users', { ...target, salt, passwordHash, resetCode: '' });
+      await writeAudit('RESET_PASSWORD', 'Users', target.id, `Password akun ${target.username} diperbarui via kode rahasia.`);
+      await refreshData();
+      return { ok: true };
+    },
+    [data.users, refreshData, writeAudit]
+  );
+
+  const updateOwnProfilePhoto = useCallback(
+    async (file: File) => {
+      if (!currentUser || isGuest(currentUser)) {
+        return { ok: false, error: 'Silakan login dengan akun pegawai untuk mengubah foto profil.' };
+      }
+      if (!file.type.startsWith('image/')) {
+        return { ok: false, error: 'File yang dipilih harus berupa gambar (JPG, PNG, WebP).' };
+      }
+      if (file.size > 5 * 1024 * 1024) {
+        return { ok: false, error: 'Ukuran foto maksimal 5 MB.' };
+      }
+
+      const uploaded = await uploadImageToDriveOrDataUrl(file, data.settings, {
+        maxDim: 640,
+        quality: 0.84,
+      });
+      const updatedUser: User = { ...currentUser, fotoUrl: uploaded.url };
+      await upsertEntity('users', updatedUser);
+      setCurrentUser(updatedUser);
+      await writeAudit('UBAH_FOTO_PROFIL', 'Users', currentUser.id, `${currentUser.nama} memperbarui foto profil.`);
+      pushToast({
+        title: 'Foto Profil Diperbarui',
+        message: 'Foto profil Anda berhasil disimpan.',
+        variant: 'success',
+      });
+      await refreshData();
+      return { ok: true };
+    },
+    [currentUser, data.settings, pushToast, refreshData, writeAudit]
+  );
+
+  const changeOwnPassword = useCallback(
+    async (currentPassword: string, newPassword: string) => {
+      if (!currentUser || isGuest(currentUser)) {
+        return { ok: false, error: 'Silakan login dengan akun pegawai untuk mengubah password.' };
+      }
+      if (newPassword.length < 6) {
+        return { ok: false, error: 'Password baru minimal 6 karakter.' };
+      }
+      const valid = await verifyPassword(currentPassword, currentUser.salt, currentUser.passwordHash);
+      if (!valid) {
+        return { ok: false, error: 'Password saat ini tidak sesuai.' };
+      }
+      const salt = generateSalt();
+      const passwordHash = await hashPassword(newPassword, salt);
+      const updatedUser: User = { ...currentUser, salt, passwordHash };
+      await upsertEntity('users', updatedUser);
+      setCurrentUser(updatedUser);
+      await writeAudit('UBAH_PASSWORD', 'Users', currentUser.id, `${currentUser.nama} memperbarui password akun.`);
+      pushToast({
+        title: 'Password Diperbarui',
+        message: 'Password baru Anda berhasil disimpan.',
+        variant: 'success',
+      });
+      await refreshData();
+      return { ok: true };
+    },
+    [currentUser, pushToast, refreshData, writeAudit]
+  );
+
+  // AGENDAS
+  const saveAgenda = useCallback(
+    async (payload: SaveAgendaPayload) => {
+      if (isGuest(currentUser)) {
+        return { ok: false, error: 'Mode tamu hanya-baca dan tidak dapat menyimpan agenda.' };
+      }
+      const existingAgenda = payload.id ? data.agendas.find((a) => a.id === payload.id) : undefined;
+      if (payload.id) {
+        if (!existingAgenda || !canModifyAgenda(currentUser, existingAgenda)) {
+          return { ok: false, error: 'Anda tidak memiliki izin untuk mengubah agenda ini.' };
+        }
+      } else if (!canCreateAgenda(currentUser)) {
+        return { ok: false, error: 'Anda tidak memiliki izin untuk merekam agenda baru.' };
+      }
+      if (payload.waktuSelesai <= payload.waktuMulai) {
+        return { ok: false, error: 'Jam selesai harus lebih besar dari jam mulai.' };
+      }
+      const range = expandDateRange(payload.tanggalMulai, payload.tanggalSelesai ?? payload.tanggalMulai, 31);
+      if (range.error) return { ok: false, error: range.error };
+
+      const conflicts = detectAgendaConflicts(
+        {
+          ignoreAgendaId: payload.id,
+          dates: range.dates,
+          waktuMulai: payload.waktuMulai,
+          waktuSelesai: payload.waktuSelesai,
+          pimpinanIds: payload.pimpinanIds,
+          lokasi: payload.lokasi,
+        },
+        data.agendas,
+        data.units
+      );
+
+      if (conflicts.length > 0) {
+        await createNotification({
+          targetUserId: currentUser?.id,
+          judul: 'Benturan Agenda Terdeteksi',
+          pesan: `${conflicts[0].alasan} pada ${conflicts[0].tanggal} (${conflicts[0].waktu}).`,
+          tipe: 'BENTROK',
+          targetTab: 'rekam-agenda',
+        });
+        await refreshData();
+        return { ok: false, conflicts, error: 'Terdapat benturan jadwal atau ruang rapat. Periksa detail konflik.' };
+      }
+
+      const now = nowWibIso();
+      const batchId = uid('batch');
+      const existingLinkedLoan = existingAgenda?.linkedLoanId
+        ? data.loans.find((l) => l.id === existingAgenda.linkedLoanId)
+        : undefined;
+      const hasActiveLinkedLoan =
+        !!existingLinkedLoan &&
+        existingLinkedLoan.status !== 'DIBATALKAN' &&
+        existingLinkedLoan.status !== 'DITOLAK' &&
+        existingLinkedLoan.status !== 'SELESAI';
+      const agendasToSave: Agenda[] = [];
+      const loansToSave: Loan[] = [];
+
+      if (payload.butuhMobilDinas && !hasActiveLinkedLoan) {
+        let chosenVehicleId = payload.alokasiMobil?.vehicleId;
+        let chosenDriverId = payload.alokasiMobil?.driverId;
+
+        if (chosenVehicleId) {
+          const loanConflicts = detectLoanConflicts(
+            {
+              dates: range.dates,
+              waktuMulai: payload.waktuMulai,
+              waktuSelesai: payload.waktuSelesai,
+              vehicleId: chosenVehicleId,
+              driverId: chosenDriverId || undefined,
+              equipmentIds: [],
+            },
+            data.loans,
+            data.vehicles,
+            data.equipment,
+            data.drivers,
+            data.availabilities
+          );
+          if (loanConflicts.length > 0) {
+            return {
+              ok: false,
+              conflicts: loanConflicts,
+              error: `Benturan alokasi kendaraan/pengemudi: ${loanConflicts[0].alasan}`,
+            };
+          }
+        } else {
+          const available = findAvailableVehicleAndDriver(
+            range.dates,
+            payload.waktuMulai,
+            payload.waktuSelesai,
+            data.vehicles,
+            data.drivers,
+            data.loans,
+            data.availabilities
+          );
+          if (!available.vehicle) {
+            return {
+              ok: false,
+              error: 'Tidak ada kendaraan dinas yang tersedia pada tanggal dan jam tersebut. Hilangkan centang mobil dinas atau ubah waktu.',
+            };
+          }
+          chosenVehicleId = available.vehicle.id;
+          chosenDriverId = available.driver?.id;
+        }
+
+        const loanBatch = uid('lbatch');
+        range.dates.forEach((tgl, i) => {
+          const loanId = uid('loan');
+          loansToSave.push({
+            id: loanId,
+            batchId: loanBatch,
+            jenisPeminjaman: 'KENDARAAN',
+            tanggal: tgl,
+            waktuMulai: payload.waktuMulai,
+            waktuSelesai: payload.waktuSelesai,
+            pemohonId: currentUser?.id ?? 'usr-sekkanwil',
+            unitId: payload.unitId,
+            tujuanDaerah: payload.alokasiMobil?.tujuanDaerah?.trim() || payload.lokasi,
+            alasanPenggunaan: payload.alokasiMobil?.alasanPenggunaan?.trim() || `Dukungan Agenda: ${payload.judul}`,
+            jumlahPenumpang: payload.alokasiMobil?.jumlahPenumpang ?? Math.max(1, payload.pimpinanIds.length),
+            vehicleId: chosenVehicleId,
+            equipmentIds: [],
+            driverId: chosenDriverId || undefined,
+            status: 'DISETUJUI',
+            catatanApproval: 'Disetujui otomatis terintegrasi dari form Rekam Agenda Pimpinan.',
+            approvedBy: currentUser?.id,
+            createdAt: now,
+          });
+          agendasToSave.push({
+            id: i === 0 && payload.id ? payload.id : uid('agd'),
+            batchId,
+            tanggal: tgl,
+            waktuMulai: payload.waktuMulai,
+            waktuSelesai: payload.waktuSelesai,
+            judul: payload.judul.trim(),
+            kategoriId: payload.kategoriId,
+            pimpinanIds: payload.pimpinanIds,
+            unitId: payload.unitId,
+            lokasi: payload.lokasi.trim(),
+            tautanMeeting: payload.tautanMeeting.trim(),
+            tautanMateri: payload.tautanMateri.trim(),
+            prioritas: payload.prioritas,
+            status: existingAgenda?.status ?? 'AKTIF',
+            statusUsulanPimpinan: payload.statusUsulanPimpinan,
+            catatanSekretaris: payload.catatanSekretaris.trim(),
+            butuhMobilDinas: true,
+            linkedLoanId: loanId,
+            delegatedToUserId: i === 0 ? existingAgenda?.delegatedToUserId : undefined,
+            delegatedToName: i === 0 ? existingAgenda?.delegatedToName : undefined,
+            delegationNote: i === 0 ? existingAgenda?.delegationNote : undefined,
+            notulensi: i === 0 ? existingAgenda?.notulensi : undefined,
+            createdBy: existingAgenda?.createdBy ?? currentUser?.id ?? 'usr-sekkanwil',
+            createdAt: existingAgenda?.createdAt ?? now,
+            updatedAt: now,
+          });
+        });
+      } else {
+        let nextLinkedLoanId: string | undefined = existingAgenda?.linkedLoanId;
+        if (!payload.butuhMobilDinas && hasActiveLinkedLoan && existingLinkedLoan) {
+          // User membatalkan alokasi mobil dinas saat mengedit agenda
+          loansToSave.push({ ...existingLinkedLoan, status: 'DIBATALKAN' });
+          nextLinkedLoanId = undefined;
+        } else if (payload.butuhMobilDinas && hasActiveLinkedLoan && existingLinkedLoan) {
+          const targetVehicleId = payload.alokasiMobil?.vehicleId ?? existingLinkedLoan.vehicleId;
+          const targetDriverId =
+            payload.alokasiMobil !== undefined ? payload.alokasiMobil.driverId || undefined : existingLinkedLoan.driverId;
+          const loanConflicts = detectLoanConflicts(
+            {
+              ignoreLoanId: existingLinkedLoan.id,
+              dates: range.dates,
+              waktuMulai: payload.waktuMulai,
+              waktuSelesai: payload.waktuSelesai,
+              vehicleId: targetVehicleId,
+              driverId: targetDriverId,
+              equipmentIds: existingLinkedLoan.equipmentIds ?? [],
+            },
+            data.loans,
+            data.vehicles,
+            data.equipment,
+            data.drivers,
+            data.availabilities
+          );
+          if (loanConflicts.length > 0) {
+            return {
+              ok: false,
+              conflicts: loanConflicts,
+              error: `Benturan alokasi kendaraan/pengemudi: ${loanConflicts[0].alasan}`,
+            };
+          }
+          loansToSave.push({
+            ...existingLinkedLoan,
+            tanggal: range.dates[0],
+            waktuMulai: payload.waktuMulai,
+            waktuSelesai: payload.waktuSelesai,
+            vehicleId: targetVehicleId,
+            driverId: targetDriverId,
+            tujuanDaerah: payload.alokasiMobil?.tujuanDaerah?.trim() || payload.lokasi,
+            alasanPenggunaan:
+              payload.alokasiMobil?.alasanPenggunaan?.trim() || existingLinkedLoan.alasanPenggunaan,
+            jumlahPenumpang: payload.alokasiMobil?.jumlahPenumpang ?? existingLinkedLoan.jumlahPenumpang,
+          });
+        }
+        range.dates.forEach((tgl, i) => {
+          agendasToSave.push({
+            id: i === 0 && payload.id ? payload.id : uid('agd'),
+            batchId: existingAgenda?.batchId ?? batchId,
+            tanggal: tgl,
+            waktuMulai: payload.waktuMulai,
+            waktuSelesai: payload.waktuSelesai,
+            judul: payload.judul.trim(),
+            kategoriId: payload.kategoriId,
+            pimpinanIds: payload.pimpinanIds,
+            unitId: payload.unitId,
+            lokasi: payload.lokasi.trim(),
+            tautanMeeting: payload.tautanMeeting.trim(),
+            tautanMateri: payload.tautanMateri.trim(),
+            prioritas: payload.prioritas,
+            status: existingAgenda?.status ?? 'AKTIF',
+            statusUsulanPimpinan: payload.statusUsulanPimpinan,
+            catatanSekretaris: payload.catatanSekretaris.trim(),
+            butuhMobilDinas: payload.butuhMobilDinas,
+            linkedLoanId: nextLinkedLoanId,
+            delegatedToUserId: i === 0 ? existingAgenda?.delegatedToUserId : undefined,
+            delegatedToName: i === 0 ? existingAgenda?.delegatedToName : undefined,
+            delegationNote: i === 0 ? existingAgenda?.delegationNote : undefined,
+            notulensi: i === 0 ? existingAgenda?.notulensi : undefined,
+            createdBy: existingAgenda?.createdBy ?? currentUser?.id ?? 'usr-sekkanwil',
+            createdAt: existingAgenda?.createdAt ?? now,
+            updatedAt: now,
+          });
+        });
+      }
+
+      await upsertManyEntities('agendas', agendasToSave);
+      if (loansToSave.length > 0) {
+        await upsertManyEntities('loans', loansToSave);
+      }
+
+      await writeAudit(
+        payload.id ? 'UBAH_AGENDA' : 'REKAM_AGENDA',
+        'Agendas',
+        agendasToSave[0].id,
+        `${agendasToSave.length} baris agenda "${payload.judul}" (${range.dates[0]} s.d. ${range.dates[range.dates.length - 1]})`,
+        payload.alasanKoreksi || ''
+      );
+
+      if (payload.statusUsulanPimpinan === 'USULAN') {
+        const involvesKanwil = payload.pimpinanIds.includes('unit-kanwil');
+        const unitLeadersToNotify = data.users.filter(
+          (u) =>
+            u.status === 'AKTIF' &&
+            u.role === 'KEPALA_BAGIAN' &&
+            (u.unitId === payload.unitId || payload.pimpinanIds.includes(u.unitId))
+        );
+        if (involvesKanwil || unitLeadersToNotify.length === 0) {
+          await createNotification({
+            targetRole: 'SEKRETARIS_KANWIL',
+            judul: 'Usulan Kehadiran Pimpinan Baru',
+            pesan: `${currentUser?.nama ?? 'Unit'} mengusulkan kehadiran pimpinan untuk "${payload.judul}".`,
+            tipe: 'AGENDA',
+            targetTab: 'ruang-pimpinan',
+            targetRecordId: agendasToSave[0].id,
+          });
+        }
+        for (const kb of unitLeadersToNotify) {
+          await createNotification({
+            targetUserId: kb.id,
+            judul: 'Usulan Kehadiran Pimpinan Bagian/Bidang',
+            pesan: `${currentUser?.nama ?? 'Unit'} mengusulkan kehadiran pada "${payload.judul}".`,
+            tipe: 'AGENDA',
+            targetTab: 'ruang-pimpinan',
+            targetRecordId: agendasToSave[0].id,
+          });
+        }
+      } else {
+        pushToast({
+          title: payload.id ? 'Agenda Diperbarui' : 'Agenda Tersimpan',
+          message:
+            loansToSave.length > 0
+              ? `${agendasToSave.length} agenda & alokasi mobil dinas otomatis disetujui.`
+              : `${agendasToSave.length} jadwal agenda berhasil direkam tanpa benturan.`,
+          variant: 'success',
+        });
+      }
+
+      await refreshData();
+      return { ok: true, createdIds: agendasToSave.map((a) => a.id) };
+    },
+    [createNotification, currentUser, data.agendas, data.availabilities, data.drivers, data.loans, data.units, data.users, data.vehicles, pushToast, refreshData, writeAudit]
+  );
+
+  const quickFlagAgenda = useCallback(
+    async (agendaId: string, status: AgendaStatus, reason = '') => {
+      const target = data.agendas.find((a) => a.id === agendaId);
+      if (!target || !canQuickFlagAgenda(currentUser, target)) return;
+      await upsertEntity('agendas', { ...target, status, updatedAt: nowWibIso() });
+      await writeAudit('UBAH_STATUS_AGENDA', 'Agendas', agendaId, `Status agenda "${target.judul}" -> ${status}`, reason);
+      pushToast({
+        title: 'Status Agenda Diperbarui',
+        message: `"${target.judul}" ditandai sebagai ${status}.`,
+        variant: 'success',
+      });
+      await refreshData();
+    },
+    [currentUser, data.agendas, pushToast, refreshData, writeAudit]
+  );
+
+  const duplicateAgendaNextDay = useCallback(
+    async (agendaId: string) => {
+      const source = data.agendas.find((a) => a.id === agendaId);
+      if (!source) return { ok: false, error: 'Agenda tidak ditemukan.' };
+      if (!canModifyAgenda(currentUser, source)) {
+        return { ok: false, error: 'Anda tidak memiliki izin menduplikasi agenda ini.' };
+      }
+      const nextDate = addDaysWib(source.tanggal, 1);
+      const conflicts = detectAgendaConflicts(
+        {
+          dates: [nextDate],
+          waktuMulai: source.waktuMulai,
+          waktuSelesai: source.waktuSelesai,
+          pimpinanIds: source.pimpinanIds,
+          lokasi: source.lokasi,
+        },
+        data.agendas,
+        data.units
+      );
+      if (conflicts.length > 0) {
+        return { ok: false, error: `Duplikasi ke ${nextDate} bentrok dengan "${conflicts[0].konflikDengan}".`, conflicts };
+      }
+
+      const now = nowWibIso();
+      const copy: Agenda = {
+        ...source,
+        id: uid('agd'),
+        tanggal: nextDate,
+        status: 'AKTIF',
+        linkedLoanId: undefined,
+        butuhMobilDinas: false,
+        createdBy: currentUser?.id ?? source.createdBy,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await upsertEntity('agendas', copy);
+      await writeAudit('DUPLIKASI_AGENDA', 'Agendas', copy.id, `Duplikasi "${source.judul}" ke ${nextDate}`);
+      pushToast({ title: 'Agenda Diduplikasi', message: `Salinan dibuat untuk tanggal ${nextDate}.`, variant: 'success' });
+      await refreshData();
+      return { ok: true };
+    },
+    [currentUser, data.agendas, data.units, pushToast, refreshData, writeAudit]
+  );
+
+  const deleteAgenda = useCallback(
+    async (agendaId: string, reason = '') => {
+      const target = data.agendas.find((a) => a.id === agendaId);
+      if (!target || !canModifyAgenda(currentUser, target)) return;
+      await deleteEntity('agendas', agendaId);
+      if (target.linkedLoanId) {
+        const linked = data.loans.find((l) => l.id === target.linkedLoanId);
+        if (linked && (linked.status === 'MENUNGGU' || linked.status === 'DISETUJUI')) {
+          await upsertEntity('loans', { ...linked, status: 'DIBATALKAN' });
+        }
+      }
+      await writeAudit('HAPUS_AGENDA', 'Agendas', agendaId, `Menghapus agenda "${target.judul}"`, reason);
+      pushToast({ title: 'Agenda Dihapus', message: 'Catatan agenda telah dihapus dari sistem.', variant: 'info' });
+      await refreshData();
+    },
+    [currentUser, data.agendas, data.loans, pushToast, refreshData, writeAudit]
+  );
+
+  const decideLeaderProposal = useCallback(
+    async (agendaId: string, decision: Exclude<LeaderProposalStatus, 'TIDAK_PERLU' | 'USULAN'>, note: string) => {
+      const target = data.agendas.find((a) => a.id === agendaId);
+      if (!target || !canApproveLeaderProposal(currentUser, target)) return;
+      await upsertEntity('agendas', {
+        ...target,
+        statusUsulanPimpinan: decision,
+        catatanSekretaris: note || target.catatanSekretaris,
+        updatedAt: nowWibIso(),
+      });
+      await writeAudit('KEPUTUSAN_USULAN_PIMPINAN', 'Agendas', agendaId, `Usulan "${target.judul}" -> ${decision}`, note);
+      await createNotification({
+        targetUserId: target.createdBy,
+        judul: `Usulan Kehadiran Pimpinan ${decision}`,
+        pesan: `Agenda "${target.judul}": ${note || decision}`,
+        tipe: 'AGENDA',
+        targetTab: 'dashboard',
+        targetRecordId: agendaId,
+      });
+      await refreshData();
+    },
+    [createNotification, currentUser, data.agendas, refreshData, writeAudit]
+  );
+
+  const delegateAgenda = useCallback(
+    async (
+      agendaId: string,
+      payload: { delegatedToUserId?: string; delegatedToName: string; delegationNote: string }
+    ) => {
+      const target = data.agendas.find((a) => a.id === agendaId);
+      if (!target || !canDelegateAgenda(currentUser, target)) return;
+      const cleanName = payload.delegatedToName.trim();
+      const updated: Agenda = {
+        ...target,
+        delegatedToUserId: cleanName ? payload.delegatedToUserId || undefined : undefined,
+        delegatedToName: cleanName || undefined,
+        delegationNote: cleanName ? payload.delegationNote.trim() : undefined,
+        statusUsulanPimpinan:
+          cleanName && target.statusUsulanPimpinan === 'USULAN' ? 'DISETUJUI' : target.statusUsulanPimpinan,
+        updatedAt: nowWibIso(),
+      };
+      await upsertEntity('agendas', updated);
+      await writeAudit(
+        'DELEGASI_AGENDA',
+        'Agendas',
+        agendaId,
+        cleanName
+          ? `Kehadiran agenda "${target.judul}" diwakilkan kepada ${cleanName}`
+          : `Penugasan perwakilan agenda "${target.judul}" dibatalkan.`,
+        payload.delegationNote
+      );
+      if (cleanName && payload.delegatedToUserId) {
+        await createNotification({
+          targetUserId: payload.delegatedToUserId,
+          judul: 'Penugasan Mewakili Pimpinan',
+          pesan: `Anda ditunjuk mewakili pimpinan pada "${target.judul}" (${target.tanggal} ${target.waktuMulai} WIB).`,
+          tipe: 'AGENDA',
+          targetTab: 'kalender',
+          targetRecordId: agendaId,
+        });
+      }
+      pushToast({
+        title: cleanName ? 'Perwakilan Ditugaskan' : 'Delegasi Dibatalkan',
+        message: cleanName
+          ? `Agenda "${target.judul}" diwakilkan kepada ${cleanName}.`
+          : 'Penugasan perwakilan dihapus.',
+        variant: 'success',
+      });
+      await refreshData();
+    },
+    [createNotification, currentUser, data.agendas, pushToast, refreshData, writeAudit]
+  );
+
+  const saveAgendaMinutes = useCallback(
+    async (agendaId: string, notulensi: string) => {
+      const target = data.agendas.find((a) => a.id === agendaId);
+      if (!target || !canEditMinutesOrActionItem(currentUser, target)) return;
+      await upsertEntity('agendas', {
+        ...target,
+        notulensi: notulensi.trim(),
+        updatedAt: nowWibIso(),
+      });
+      await writeAudit('SIMPAN_NOTULENSI', 'Agendas', agendaId, `Notulensi agenda "${target.judul}" diperbarui.`);
+      pushToast({
+        title: 'Notulensi Tersimpan',
+        message: `Catatan hasil rapat "${target.judul}" berhasil disimpan.`,
+        variant: 'success',
+      });
+      await refreshData();
+    },
+    [currentUser, data.agendas, pushToast, refreshData, writeAudit]
+  );
+
+  const saveActionItem = useCallback(
+    async (payload: {
+      id?: string;
+      agendaId: string;
+      judulTugas: string;
+      picUserId?: string;
+      picNama: string;
+      unitId: string;
+      tenggat: string;
+      status: ActionItemStatus;
+      catatan: string;
+    }) => {
+      const agenda = data.agendas.find((a) => a.id === payload.agendaId);
+      const existing = payload.id ? data.actionItems.find((i) => i.id === payload.id) : undefined;
+      if (existing) {
+        const canFullEdit =
+          agenda || currentUser?.role !== 'KEPALA_BAGIAN'
+            ? canEditMinutesOrActionItem(currentUser, agenda)
+            : isActionItemInUnitScope(currentUser, existing);
+        const canStatusOnly = canUpdateActionItemStatus(currentUser, existing, agenda);
+        if (!canFullEdit && !canStatusOnly) return;
+      } else if (!agenda || !canEditMinutesOrActionItem(currentUser, agenda)) {
+        return;
+      }
+
+      const now = nowWibIso();
+      const record: ActionItem = {
+        id: existing?.id ?? uid('act'),
+        agendaId: payload.agendaId,
+        judulTugas: payload.judulTugas.trim(),
+        picUserId: payload.picUserId || undefined,
+        picNama: payload.picNama.trim(),
+        unitId: payload.unitId,
+        tenggat: payload.tenggat,
+        status: payload.status,
+        catatan: payload.catatan.trim(),
+        createdBy: existing?.createdBy ?? currentUser?.id ?? 'usr-kakanwil',
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+      await upsertEntity('actionItems', record);
+      await writeAudit(
+        existing ? 'UBAH_TINDAK_LANJUT' : 'TAMBAH_TINDAK_LANJUT',
+        'ActionItems',
+        record.id,
+        `Tindak lanjut "${record.judulTugas}" (${record.status}) · PIC: ${record.picNama}`
+      );
+      if (!existing && record.picUserId && record.picUserId !== currentUser?.id) {
+        await createNotification({
+          targetUserId: record.picUserId,
+          judul: 'Tindak Lanjut Rapat Baru',
+          pesan: `Anda ditunjuk sebagai PIC: "${record.judulTugas}" (tenggat ${record.tenggat}).`,
+          tipe: 'AGENDA',
+          targetTab: 'kalender',
+          targetRecordId: record.agendaId,
+        });
+      }
+      pushToast({
+        title: existing ? 'Tindak Lanjut Diperbarui' : 'Tindak Lanjut Ditambahkan',
+        message: `"${record.judulTugas}" (${record.status}).`,
+        variant: 'success',
+      });
+      await refreshData();
+    },
+    [createNotification, currentUser, data.actionItems, data.agendas, pushToast, refreshData, writeAudit]
+  );
+
+  const deleteActionItem = useCallback(
+    async (actionItemId: string) => {
+      const existing = data.actionItems.find((i) => i.id === actionItemId);
+      if (!existing) return;
+      const agenda = data.agendas.find((a) => a.id === existing.agendaId);
+      const allowDelete =
+        agenda || currentUser?.role !== 'KEPALA_BAGIAN'
+          ? canEditMinutesOrActionItem(currentUser, agenda)
+          : isActionItemInUnitScope(currentUser, existing);
+      if (!allowDelete) return;
+      await deleteEntity('actionItems', actionItemId);
+      await writeAudit('HAPUS_TINDAK_LANJUT', 'ActionItems', actionItemId, `Menghapus tindak lanjut "${existing.judulTugas}"`);
+      pushToast({ title: 'Tindak Lanjut Dihapus', message: 'Item tindak lanjut telah dihapus.', variant: 'info' });
+      await refreshData();
+    },
+    [currentUser, data.actionItems, data.agendas, pushToast, refreshData, writeAudit]
+  );
+
+  // AVAILABILITY (DINAS LUAR / CUTI / DIKLAT / IZIN)
+  const saveAvailability = useCallback(
+    async (payload: SaveAvailabilityPayload): Promise<{ ok: boolean; error?: string }> => {
+      if (!canSubmitAvailability(currentUser)) {
+        return { ok: false, error: 'Silakan login untuk mencatat ketidakhadiran / dinas luar / cuti.' };
+      }
+      const existing = payload.id ? data.availabilities.find((a) => a.id === payload.id) : undefined;
+      if (payload.id && (!existing || !canModifyAvailability(currentUser, existing))) {
+        return { ok: false, error: 'Anda tidak memiliki izin mengubah catatan ini.' };
+      }
+      if (!payload.subjekNama.trim()) {
+        return { ok: false, error: 'Pilih atau isi nama pejabat / pegawai / pengemudi.' };
+      }
+      if (!payload.tanggalMulai || !payload.tanggalSelesai) {
+        return { ok: false, error: 'Tanggal mulai dan tanggal selesai wajib diisi.' };
+      }
+      if (payload.tanggalSelesai < payload.tanggalMulai) {
+        return { ok: false, error: 'Tanggal selesai tidak boleh lebih awal dari tanggal mulai.' };
+      }
+      if (!payload.sepanjangHari) {
+        if (!payload.waktuMulai || !payload.waktuSelesai || payload.waktuSelesai <= payload.waktuMulai) {
+          return { ok: false, error: 'Jam selesai harus lebih besar dari jam mulai.' };
+        }
+      }
+      if (!payload.tujuanAtauKeterangan.trim()) {
+        return { ok: false, error: 'Keterangan / tujuan wajib diisi.' };
+      }
+
+      const actor = currentUser!;
+      const canDirectApprove =
+        ['ADMIN', 'SEKRETARIS_KANWIL', 'KEPALA_KANWIL', 'PENGELOLA_DINAS_LUAR'].includes(actor.role) ||
+        (actor.role === 'KEPALA_BAGIAN' && payload.unitId === actor.unitId) ||
+        (payload.subjekTipe === 'PENGEMUDI' && canManageDrivers(actor)) ||
+        (actor.role === 'SEKRETARIS_UNIT' && payload.subjekTipe === 'PIMPINAN' && payload.unitId === actor.unitId);
+
+      const nextStatus: AvailabilityStatus = canDirectApprove
+        ? payload.status ?? existing?.status ?? 'DISETUJUI'
+        : 'MENUNGGU';
+
+      const now = nowWibIso();
+      const record: AvailabilityEntry = {
+        id: existing?.id ?? uid('avl'),
+        subjekTipe: payload.subjekTipe,
+        userId: payload.userId || undefined,
+        driverId: payload.driverId || undefined,
+        subjekNama: payload.subjekNama.trim(),
+        unitId: payload.unitId || 'unit-umum',
+        jabatan: payload.jabatan.trim(),
+        jenis: payload.jenis,
+        tanggalMulai: payload.tanggalMulai,
+        tanggalSelesai: payload.tanggalSelesai,
+        sepanjangHari: payload.sepanjangHari,
+        waktuMulai: payload.sepanjangHari ? undefined : payload.waktuMulai,
+        waktuSelesai: payload.sepanjangHari ? undefined : payload.waktuSelesai,
+        tujuanAtauKeterangan: payload.tujuanAtauKeterangan.trim(),
+        nomorSuratTugas: payload.nomorSuratTugas?.trim() || undefined,
+        penggantiNama: payload.penggantiNama?.trim() || undefined,
+        status: nextStatus,
+        catatanApproval:
+          existing?.catatanApproval ??
+          (nextStatus === 'DISETUJUI' && canDirectApprove ? `Dicatat langsung oleh ${actor.nama}.` : undefined),
+        approvedBy: nextStatus === 'DISETUJUI' ? existing?.approvedBy ?? actor.id : existing?.approvedBy,
+        createdBy: existing?.createdBy ?? actor.id,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+
+      await upsertEntity('availabilities', record);
+
+      const today = todayWib();
+      if (
+        record.status === 'DISETUJUI' &&
+        record.subjekTipe === 'PENGEMUDI' &&
+        record.driverId &&
+        today >= record.tanggalMulai &&
+        today <= record.tanggalSelesai
+      ) {
+        const drv = data.drivers.find((d) => d.id === record.driverId);
+        if (drv && drv.status !== 'LIBUR') {
+          await upsertEntity('drivers', { ...drv, status: 'LIBUR' });
+        }
+      }
+
+      const kindLabel = AVAILABILITY_KIND_LABELS[record.jenis] ?? record.jenis;
+      await writeAudit(
+        payload.id ? 'UBAH_KETERSEDIAAN' : 'REKAM_KETERSEDIAAN',
+        'Availabilities',
+        record.id,
+        `${record.subjekNama} · ${kindLabel} (${record.tanggalMulai} s.d. ${record.tanggalSelesai}) [${record.status}]`
+      );
+
+      if (!payload.id && record.status === 'MENUNGGU') {
+        if (record.subjekTipe === 'PENGEMUDI') {
+          await createNotification({
+            targetRole: 'PENGELOLA_ASET',
+            judul: `Pengajuan ${kindLabel} Pengemudi`,
+            pesan: `${record.subjekNama} mengajukan ${kindLabel.toLowerCase()} (${record.tanggalMulai} s.d. ${record.tanggalSelesai}).`,
+            tipe: 'SISTEM',
+            targetTab: 'kalender',
+            targetRecordId: record.id,
+          });
+        } else {
+          const kabids = data.users.filter(
+            (u) =>
+              u.status === 'AKTIF' &&
+              u.role === 'KEPALA_BAGIAN' &&
+              u.unitId === record.unitId &&
+              u.id !== actor.id
+          );
+          if (kabids.length > 0) {
+            for (const kb of kabids) {
+              await createNotification({
+                targetUserId: kb.id,
+                judul: `Pengajuan ${kindLabel} Pegawai`,
+                pesan: `${record.subjekNama} mengajukan ${kindLabel.toLowerCase()} (${record.tanggalMulai} s.d. ${record.tanggalSelesai}).`,
+                tipe: 'SISTEM',
+                targetTab: 'kalender',
+                targetRecordId: record.id,
+              });
+            }
+          } else {
+            await createNotification({
+              targetRole: 'SEKRETARIS_KANWIL',
+              judul: `Pengajuan ${kindLabel} Baru`,
+              pesan: `${record.subjekNama} mengajukan ${kindLabel.toLowerCase()} (${record.tanggalMulai} s.d. ${record.tanggalSelesai}).`,
+              tipe: 'SISTEM',
+              targetTab: 'kalender',
+              targetRecordId: record.id,
+            });
+          }
+        }
+        await createNotification({
+          targetRole: 'PENGELOLA_DINAS_LUAR',
+          judul: `Pengajuan ${kindLabel} Baru`,
+          pesan: `${record.subjekNama} mengajukan ${kindLabel.toLowerCase()} (${record.tanggalMulai} s.d. ${record.tanggalSelesai}).`,
+          tipe: 'SISTEM',
+          targetTab: 'kalender',
+          targetRecordId: record.id,
+        });
+      }
+
+      pushToast({
+        title: payload.id ? 'Catatan Ketersediaan Diperbarui' : 'Catatan Ketersediaan Disimpan',
+        message: `${record.subjekNama} · ${kindLabel} (${record.status === 'MENUNGGU' ? 'Menunggu Persetujuan' : 'Disetujui'}).`,
+        variant: 'success',
+      });
+      await refreshData();
+      return { ok: true };
+    },
+    [createNotification, currentUser, data.availabilities, data.drivers, data.users, pushToast, refreshData, writeAudit]
+  );
+
+  const decideAvailability = useCallback(
+    async (id: string, decision: 'DISETUJUI' | 'DITOLAK', note = ''): Promise<{ ok: boolean; error?: string }> => {
+      const target = data.availabilities.find((a) => a.id === id);
+      if (!target) return { ok: false, error: 'Data tidak ditemukan.' };
+      if (!canApproveAvailability(currentUser, target)) {
+        return { ok: false, error: 'Anda tidak memiliki kewenangan memproses persetujuan ini.' };
+      }
+
+      const updated: AvailabilityEntry = {
+        ...target,
+        status: decision,
+        catatanApproval: note.trim() || (decision === 'DISETUJUI' ? 'Disetujui.' : 'Ditolak.'),
+        approvedBy: currentUser?.id,
+        updatedAt: nowWibIso(),
+      };
+      await upsertEntity('availabilities', updated);
+
+      const today = todayWib();
+      if (
+        decision === 'DISETUJUI' &&
+        updated.subjekTipe === 'PENGEMUDI' &&
+        updated.driverId &&
+        today >= updated.tanggalMulai &&
+        today <= updated.tanggalSelesai
+      ) {
+        const drv = data.drivers.find((d) => d.id === updated.driverId);
+        if (drv && drv.status !== 'LIBUR') {
+          await upsertEntity('drivers', { ...drv, status: 'LIBUR' });
+        }
+      }
+
+      const kindLabel = AVAILABILITY_KIND_LABELS[updated.jenis] ?? updated.jenis;
+      await writeAudit(
+        'APPROVAL_KETERSEDIAAN',
+        'Availabilities',
+        id,
+        `${updated.subjekNama} (${kindLabel}) -> ${decision}`,
+        note
+      );
+
+      const notifyUserId = updated.userId || updated.createdBy;
+      if (notifyUserId && notifyUserId !== currentUser?.id) {
+        await createNotification({
+          targetUserId: notifyUserId,
+          judul: `Pengajuan ${kindLabel} ${decision === 'DISETUJUI' ? 'Disetujui' : 'Ditolak'}`,
+          pesan: `${kindLabel} (${updated.tanggalMulai} s.d. ${updated.tanggalSelesai}): ${updated.catatanApproval}`,
+          tipe: 'SISTEM',
+          targetTab: 'kalender',
+          targetRecordId: id,
+        });
+      }
+
+      pushToast({
+        title: `Pengajuan ${decision === 'DISETUJUI' ? 'Disetujui' : 'Ditolak'}`,
+        message: `${updated.subjekNama} · ${kindLabel}.`,
+        variant: decision === 'DISETUJUI' ? 'success' : 'info',
+      });
+      await refreshData();
+      return { ok: true };
+    },
+    [createNotification, currentUser, data.availabilities, data.drivers, pushToast, refreshData, writeAudit]
+  );
+
+  const deleteAvailability = useCallback(
+    async (id: string) => {
+      const target = data.availabilities.find((a) => a.id === id);
+      if (!target || (!canModifyAvailability(currentUser, target) && !isAdmin(currentUser))) return;
+      await deleteEntity('availabilities', id);
+      await writeAudit(
+        'HAPUS_KETERSEDIAAN',
+        'Availabilities',
+        id,
+        `Menghapus catatan ${AVAILABILITY_KIND_LABELS[target.jenis] ?? target.jenis} atas nama ${target.subjekNama}`
+      );
+      pushToast({
+        title: 'Catatan Dihapus',
+        message: `Catatan ketersediaan ${target.subjekNama} telah dihapus.`,
+        variant: 'info',
+      });
+      await refreshData();
+    },
+    [currentUser, data.availabilities, pushToast, refreshData, writeAudit]
+  );
+
+  // LOANS
+  const submitLoan = useCallback(
+    async (payload: SaveLoanPayload) => {
+      if (!canSubmitLoan(currentUser)) {
+        return { ok: false, error: 'Peran Anda tidak diizinkan mengajukan peminjaman aset.' };
+      }
+      if (payload.waktuSelesai <= payload.waktuMulai) {
+        return { ok: false, error: 'Jam selesai harus lebih besar dari jam mulai.' };
+      }
+      if (!payload.vehicleId && payload.equipmentIds.length === 0) {
+        return { ok: false, error: 'Pilih minimal satu kendaraan atau peralatan elektronik.' };
+      }
+
+      const range = expandDateRange(payload.tanggalMulai, payload.tanggalSelesai ?? payload.tanggalMulai, 31);
+      if (range.error) return { ok: false, error: range.error };
+
+      const conflicts = detectLoanConflicts(
+        {
+          dates: range.dates,
+          waktuMulai: payload.waktuMulai,
+          waktuSelesai: payload.waktuSelesai,
+          vehicleId: payload.vehicleId,
+          equipmentIds: payload.equipmentIds,
+        },
+        data.loans,
+        data.vehicles,
+        data.equipment,
+        data.drivers,
+        data.availabilities
+      );
+
+      if (conflicts.length > 0) {
+        return { ok: false, conflicts, error: 'Terdapat benturan jadwal peminjaman aset pada tanggal/jam tersebut.' };
+      }
+
+      const now = nowWibIso();
+      const batchId = uid('lbatch');
+      const createdLoans: Loan[] = range.dates.map((tgl) => ({
+        id: uid('loan'),
+        batchId,
+        jenisPeminjaman: payload.jenisPeminjaman,
+        tanggal: tgl,
+        waktuMulai: payload.waktuMulai,
+        waktuSelesai: payload.waktuSelesai,
+        pemohonId: currentUser?.id ?? 'usr-pegawai',
+        unitId: currentUser?.unitId ?? 'unit-umum',
+        tujuanDaerah: payload.tujuanDaerah.trim(),
+        alasanPenggunaan: payload.alasanPenggunaan.trim(),
+        jumlahPenumpang: payload.jumlahPenumpang,
+        vehicleId: payload.vehicleId || undefined,
+        equipmentIds: payload.equipmentIds,
+        usulanDriverId: payload.usulanDriverId || undefined,
+        status: 'MENUNGGU',
+        createdAt: now,
+      }));
+
+      await upsertManyEntities('loans', createdLoans);
+      await writeAudit(
+        'AJUKAN_PEMINJAMAN',
+        'Loans',
+        createdLoans[0].id,
+        `${createdLoans.length} hari permohonan ${payload.jenisPeminjaman} ke ${payload.tujuanDaerah}`
+      );
+      await createNotification({
+        targetRole: 'PENGELOLA_ASET',
+        judul: 'Permohonan Peminjaman Baru',
+        pesan: `${currentUser?.nama ?? 'Pegawai'} mengajukan peminjaman ${payload.jenisPeminjaman.toLowerCase()} ke ${payload.tujuanDaerah}.`,
+        tipe: 'PEMINJAMAN',
+        targetTab: 'peminjaman',
+        targetRecordId: createdLoans[0].id,
+      });
+
+      await refreshData();
+      return { ok: true, createdLoans };
+    },
+    [createNotification, currentUser, data.availabilities, data.drivers, data.equipment, data.loans, data.vehicles, refreshData, writeAudit]
+  );
+
+  const approveOrRejectLoan = useCallback(
+    async (
+      loanId: string,
+      decision: 'DISETUJUI' | 'DITOLAK',
+      updates: { vehicleId?: string; equipmentIds?: string[]; driverId?: string; catatanApproval: string }
+    ) => {
+      const target = data.loans.find((l) => l.id === loanId);
+      if (!target) return { ok: false, error: 'Permohonan tidak ditemukan.' };
+      if (!canApproveLoan(currentUser, target)) {
+        return { ok: false, error: 'Anda tidak memiliki kewenangan untuk memproses permohonan ini.' };
+      }
+
+      const nextVehicleId = updates.vehicleId ?? target.vehicleId;
+      const nextEqIds = updates.equipmentIds ?? target.equipmentIds;
+      const nextDriverId = updates.driverId ?? target.driverId;
+
+      if (decision === 'DISETUJUI') {
+        const conflicts = detectLoanConflicts(
+          {
+            ignoreLoanId: loanId,
+            dates: [target.tanggal],
+            waktuMulai: target.waktuMulai,
+            waktuSelesai: target.waktuSelesai,
+            vehicleId: nextVehicleId,
+            equipmentIds: nextEqIds,
+            driverId: nextDriverId,
+          },
+          data.loans,
+          data.vehicles,
+          data.equipment,
+          data.drivers,
+          data.availabilities
+        );
+        if (conflicts.length > 0) {
+          return { ok: false, conflicts, error: conflicts[0].alasan };
+        }
+      }
+
+      const updated: Loan = {
+        ...target,
+        vehicleId: nextVehicleId,
+        equipmentIds: nextEqIds,
+        driverId: nextDriverId,
+        status: decision,
+        catatanApproval: updates.catatanApproval,
+        approvedBy: currentUser?.id,
+      };
+
+      await upsertEntity('loans', updated);
+      await writeAudit('APPROVAL_PEMINJAMAN', 'Loans', loanId, `Permohonan -> ${decision}`, updates.catatanApproval);
+      await createNotification({
+        targetUserId: target.pemohonId,
+        judul: `Peminjaman ${decision}`,
+        pesan: `Permohonan ke ${target.tujuanDaerah} (${target.tanggal}) telah ${decision.toLowerCase()}.`,
+        tipe: 'PEMINJAMAN',
+        targetTab: 'peminjaman',
+        targetRecordId: loanId,
+      });
+      await refreshData();
+      return { ok: true };
+    },
+    [createNotification, currentUser, data.availabilities, data.drivers, data.equipment, data.loans, data.vehicles, refreshData, writeAudit]
+  );
+
+  const cancelLoan = useCallback(
+    async (loanId: string) => {
+      const target = data.loans.find((l) => l.id === loanId);
+      if (!target || !canCancelOwnLoan(currentUser, target)) return;
+      await upsertEntity('loans', { ...target, status: 'DIBATALKAN' });
+      await writeAudit('BATAL_PEMINJAMAN', 'Loans', loanId, `Pemohon membatalkan permohonan ke ${target.tujuanDaerah}`);
+      pushToast({ title: 'Permohonan Dibatalkan', message: 'Status peminjaman diubah menjadi Dibatalkan.', variant: 'info' });
+      await refreshData();
+    },
+    [currentUser, data.loans, pushToast, refreshData, writeAudit]
+  );
+
+  const recordDriverStartTrip = useCallback(
+    async (loanId: string, odometerAwal: number, kondisiAwal: string) => {
+      if (!currentUser || (currentUser.role !== 'PENGEMUDI' && !canApproveVehicleLoan(currentUser) && !isAdmin(currentUser))) {
+        return;
+      }
+      const target = data.loans.find((l) => l.id === loanId);
+      if (!target) return;
+      await upsertEntity('loans', { ...target, status: 'BERJALAN' });
+      const handover: Handover = {
+        id: uid('hnd'),
+        loanId,
+        driverId: target.driverId,
+        odometerAwal,
+        kondisiAwal,
+        waktuSerah: nowWibIso(),
+        petugasSerah: currentUser?.nama ?? 'Pengemudi',
+      };
+      await upsertEntity('handovers', handover);
+      if (target.vehicleId) {
+        const veh = data.vehicles.find((v) => v.id === target.vehicleId);
+        if (veh && odometerAwal > (Number(veh.odometerSaatIni) || 0)) {
+          await upsertEntity('vehicles', { ...veh, odometerSaatIni: odometerAwal });
+        }
+      }
+      await writeAudit('MULAI_PERJALANAN', 'Handovers', handover.id, `Odometer awal ${odometerAwal} km (${kondisiAwal})`);
+      pushToast({ title: 'Perjalanan Dimulai', message: 'Odometer awal dan kondisi kendaraan tercatat.', variant: 'success' });
+      const latestSnap = await refreshData();
+      void syncFleetComplianceNotifications(latestSnap, currentUser, true);
+    },
+    [currentUser, data.loans, data.vehicles, pushToast, refreshData, syncFleetComplianceNotifications, writeAudit]
+  );
+
+  const recordDriverCompleteTrip = useCallback(
+    async (loanId: string, odometerAkhir: number, kondisiAkhir: string, kendala: string, fotoFile?: File | null) => {
+      if (!currentUser || (currentUser.role !== 'PENGEMUDI' && !canApproveVehicleLoan(currentUser) && !isAdmin(currentUser))) {
+        return;
+      }
+      const target = data.loans.find((l) => l.id === loanId);
+      if (!target) return;
+      const existingHandover = data.handovers.find((h) => h.loanId === loanId);
+      let buktiFotoUrl = existingHandover?.buktiFotoUrl ?? '';
+      if (fotoFile) {
+        const up = await uploadImageToDriveOrDataUrl(fotoFile, data.settings);
+        buktiFotoUrl = up.url;
+      }
+
+      await upsertEntity('loans', { ...target, status: 'SELESAI' });
+      const handover: Handover = {
+        id: existingHandover?.id ?? uid('hnd'),
+        loanId,
+        driverId: target.driverId,
+        odometerAwal: existingHandover?.odometerAwal,
+        odometerAkhir,
+        kondisiAwal: existingHandover?.kondisiAwal ?? 'Baik',
+        kondisiAkhir,
+        kendala,
+        buktiFotoUrl,
+        waktuSerah: existingHandover?.waktuSerah ?? nowWibIso(),
+        waktuKembali: nowWibIso(),
+        petugasSerah: existingHandover?.petugasSerah ?? 'TURT',
+        petugasTerima: currentUser?.nama ?? 'Pengemudi',
+      };
+      await upsertEntity('handovers', handover);
+      if (target.vehicleId) {
+        const veh = data.vehicles.find((v) => v.id === target.vehicleId);
+        if (veh && odometerAkhir > (Number(veh.odometerSaatIni) || 0)) {
+          await upsertEntity('vehicles', { ...veh, odometerSaatIni: odometerAkhir });
+        }
+      }
+      await writeAudit('SELESAI_PERJALANAN', 'Handovers', handover.id, `Odometer akhir ${odometerAkhir} km. Kendala: ${kendala || 'Tidak ada'}`);
+      pushToast({ title: 'Perjalanan Selesai', message: 'Dokumentasi pengembalian & odometer akhir tersimpan.', variant: 'success' });
+      const latestSnap = await refreshData();
+      void syncFleetComplianceNotifications(latestSnap, currentUser, true);
+    },
+    [currentUser, data.handovers, data.loans, data.settings, data.vehicles, pushToast, refreshData, syncFleetComplianceNotifications, writeAudit]
+  );
+
+  const recordEquipmentHandover = useCallback(
+    async (loanId: string, mode: 'SERAH' | 'KEMBALI', kondisi: string, kendala = '') => {
+      if (!canApproveEquipmentLoan(currentUser) && !isAdmin(currentUser)) return;
+      const target = data.loans.find((l) => l.id === loanId);
+      if (!target) return;
+      const existing = data.handovers.find((h) => h.loanId === loanId);
+      if (mode === 'SERAH') {
+        await upsertEntity('loans', { ...target, status: 'BERJALAN' });
+        await upsertEntity('handovers', {
+          id: existing?.id ?? uid('hnd'),
+          loanId,
+          kondisiAwal: kondisi,
+          waktuSerah: nowWibIso(),
+          petugasSerah: currentUser?.nama ?? 'Pengelola Peralatan',
+        });
+      } else {
+        await upsertEntity('loans', { ...target, status: 'SELESAI' });
+        await upsertEntity('handovers', {
+          id: existing?.id ?? uid('hnd'),
+          loanId,
+          kondisiAwal: existing?.kondisiAwal ?? 'Baik',
+          kondisiAkhir: kondisi,
+          kendala,
+          waktuSerah: existing?.waktuSerah ?? nowWibIso(),
+          waktuKembali: nowWibIso(),
+          petugasSerah: existing?.petugasSerah ?? 'Pengelola Peralatan',
+          petugasTerima: currentUser?.nama ?? 'Pengelola Peralatan',
+        });
+      }
+      await writeAudit(`SERAH_TERIMA_${mode}`, 'Handovers', loanId, `Kondisi: ${kondisi}`);
+      pushToast({ title: 'Serah Terima Tercatat', message: `Status aset diperbarui (${mode}).`, variant: 'success' });
+      await refreshData();
+    },
+    [currentUser, data.handovers, data.loans, pushToast, refreshData, writeAudit]
+  );
+
+  const saveMaintenance = useCallback(
+    async (record: SaveMaintenancePayload) => {
+      if (!canManageVehicles(currentUser) && !canManageEquipment(currentUser)) return;
+      const { newStnkJatuhTempo, ...rest } = record;
+      const item: MaintenanceRecord = {
+        ...rest,
+        id: rest.id ?? uid('mnt'),
+        dicatatOleh: currentUser?.nama ?? 'Pengelola Aset',
+      };
+      await upsertEntity('maintenance', item);
+
+      if (item.asetTipe === 'KENDARAAN') {
+        const veh = data.vehicles.find((v) => v.id === item.asetId);
+        if (veh) {
+          const updatedVeh: Vehicle = { ...veh };
+          let changed = false;
+          const odo = Number(item.odometerServis) || 0;
+          if (odo > (Number(updatedVeh.odometerSaatIni) || 0)) {
+            updatedVeh.odometerSaatIni = odo;
+            changed = true;
+          }
+          if (item.jenisPemeliharaan === 'SERVIS_BERKALA' && item.status === 'SELESAI') {
+            updatedVeh.lastServiceKm = odo > 0 ? odo : updatedVeh.odometerSaatIni || updatedVeh.lastServiceKm || 0;
+            updatedVeh.lastServiceDate = item.tanggalSelesai || item.tanggalMulai || todayWib();
+            updatedVeh.kondisi = 'BAIK';
+            updatedVeh.statusOperasional = 'TERSEDIA';
+            changed = true;
+          } else if (item.jenisPemeliharaan === 'PAJAK_STNK' && newStnkJatuhTempo) {
+            updatedVeh.stnkJatuhTempo = newStnkJatuhTempo;
+            changed = true;
+          } else if (item.status === 'PROSES') {
+            updatedVeh.kondisi = 'PERAWATAN';
+            updatedVeh.statusOperasional = 'MAINTENANCE';
+            changed = true;
+          } else if (item.status === 'SELESAI' && updatedVeh.statusOperasional === 'MAINTENANCE') {
+            updatedVeh.kondisi = 'BAIK';
+            updatedVeh.statusOperasional = 'TERSEDIA';
+            changed = true;
+          }
+          if (changed) {
+            await upsertEntity('vehicles', updatedVeh);
+          }
+        }
+      } else if (item.asetTipe === 'PERALATAN') {
+        const eq = data.equipment.find((e) => e.id === item.asetId);
+        if (eq) {
+          if (item.status === 'PROSES') {
+            await upsertEntity('equipment', { ...eq, kondisi: 'PERAWATAN', statusOperasional: 'MAINTENANCE' });
+          } else if (item.status === 'SELESAI' && eq.statusOperasional === 'MAINTENANCE') {
+            await upsertEntity('equipment', { ...eq, kondisi: 'BAIK', statusOperasional: 'TERSEDIA' });
+          }
+        }
+      }
+
+      await writeAudit('CATAT_PEMELIHARAAN', 'Maintenance', item.id, `${item.asetTipe}: ${item.deskripsi}`);
+      pushToast({ title: 'Pemeliharaan Disimpan', message: 'Catatan & pembaruan status aset tersimpan.', variant: 'success' });
+      const latestSnap = await refreshData();
+      void syncFleetComplianceNotifications(latestSnap, currentUser, true);
+    },
+    [currentUser, data.equipment, data.vehicles, pushToast, refreshData, syncFleetComplianceNotifications, writeAudit]
+  );
+
+  const saveFuelLog = useCallback(
+    async (payload: SaveFuelLogPayload): Promise<{ ok: boolean; error?: string }> => {
+      if (!canRecordFuel(currentUser)) {
+        const msg = 'Pengisian BBM hanya dapat dilakukan oleh Role Admin atau Pengelola Kendaraan & Peralatan.';
+        pushToast({ title: 'Akses Ditolak', message: msg, variant: 'error' });
+        return { ok: false, error: msg };
+      }
+
+      const vehicle = data.vehicles.find((v) => v.id === payload.vehicleId);
+      if (!vehicle) {
+        return { ok: false, error: 'Kendaraan dinas wajib dipilih.' };
+      }
+      if (!payload.tanggal || !payload.jam) {
+        return { ok: false, error: 'Tanggal dan jam pengisian BBM wajib diisi.' };
+      }
+      if (!Number.isFinite(payload.odometerKm) || payload.odometerKm < 0) {
+        return { ok: false, error: 'Angka odometer (km) tidak valid.' };
+      }
+      if (!Number.isFinite(payload.liter) || payload.liter <= 0) {
+        return { ok: false, error: 'Jumlah pengisian BBM (liter) harus lebih dari 0.' };
+      }
+      if (!Number.isFinite(payload.nominalBiaya) || payload.nominalBiaya <= 0) {
+        return { ok: false, error: 'Nominal biaya pengisian BBM (Rp) harus lebih dari 0.' };
+      }
+      const spbuClean = payload.spbu.trim();
+      if (!spbuClean) {
+        return { ok: false, error: 'Nama/lokasi SPBU wajib diisi.' };
+      }
+
+      let buktiFotoUrl = '';
+      if (payload.fotoFile) {
+        const allowedTypes = ['image/jpeg', 'image/png', 'image/webp'];
+        if (!allowedTypes.includes(payload.fotoFile.type)) {
+          return { ok: false, error: 'Format foto struk/BBM harus JPG, PNG, atau WebP.' };
+        }
+        if (payload.fotoFile.size > 5 * 1024 * 1024) {
+          return { ok: false, error: 'Ukuran foto struk/BBM maksimal 5 MB.' };
+        }
+        const uploadRes = await uploadImageToDriveOrDataUrl(payload.fotoFile, data.settings);
+        buktiFotoUrl = uploadRes.url;
+      }
+
+      const item: FuelLog = {
+        id: uid('bbm'),
+        vehicleId: vehicle.id,
+        tanggal: payload.tanggal,
+        jam: payload.jam,
+        odometerKm: Math.round(payload.odometerKm),
+        jenisBbm: payload.jenisBbm,
+        liter: Number(payload.liter.toFixed(2)),
+        nominalBiaya: Math.round(payload.nominalBiaya),
+        spbu: spbuClean,
+        driverId: payload.driverId || undefined,
+        catatan: payload.catatan.trim(),
+        buktiFotoUrl: buktiFotoUrl || undefined,
+        dicatatOlehId: currentUser!.id,
+        dicatatOlehNama: currentUser!.nama,
+        createdAt: nowWibIso(),
+      };
+
+      await upsertEntity('fuelLogs', item);
+      if (item.odometerKm > (Number(vehicle.odometerSaatIni) || 0)) {
+        await upsertEntity('vehicles', { ...vehicle, odometerSaatIni: item.odometerKm });
+      }
+      await writeAudit(
+        'CATAT_BBM',
+        'FuelLogs',
+        item.id,
+        `${vehicle.nama} (${vehicle.nopol}) · ${item.jenisBbm} ${item.liter} L · Rp ${item.nominalBiaya.toLocaleString('id-ID')}`
+      );
+      pushToast({
+        title: 'Pengisian BBM Tercatat',
+        message: `${vehicle.nama} (${vehicle.nopol}) · ${item.liter} liter berhasil disimpan.`,
+        variant: 'success',
+      });
+      const latestSnap = await refreshData();
+      void syncFleetComplianceNotifications(latestSnap, currentUser, true);
+      return { ok: true };
+    },
+    [currentUser, data.settings, data.vehicles, pushToast, refreshData, syncFleetComplianceNotifications, writeAudit]
+  );
+
+  const deleteFuelLog = useCallback(
+    async (id: string) => {
+      if (!canRecordFuel(currentUser)) {
+        pushToast({
+          title: 'Akses Ditolak',
+          message: 'Hanya Admin atau Pengelola Kendaraan & Peralatan yang dapat menghapus catatan BBM.',
+          variant: 'error',
+        });
+        return;
+      }
+      await deleteEntity('fuelLogs', id);
+      await writeAudit('HAPUS_BBM', 'FuelLogs', id, 'Menghapus catatan pengisian BBM kendaraan dinas');
+      pushToast({ title: 'Catatan BBM Dihapus', message: 'Data pengisian BBM telah dihapus.', variant: 'info' });
+      await refreshData();
+    },
+    [currentUser, pushToast, refreshData, writeAudit]
+  );
+
+  // MASTER DATA & ADMIN
+  const saveVehicle = useCallback(
+    async (vehicle: Omit<Vehicle, 'id'> & { id?: string }) => {
+      if (!canManageVehicles(currentUser)) return;
+      const item: Vehicle = { ...vehicle, id: vehicle.id ?? uid('veh') };
+      await upsertEntity('vehicles', item);
+      await writeAudit(vehicle.id ? 'UBAH_KENDARAAN' : 'TAMBAH_KENDARAAN', 'Vehicles', item.id, `${item.nama} (${item.nopol})`);
+      pushToast({ title: 'Data Kendaraan Tersimpan', message: `${item.nama} (${item.nopol})`, variant: 'success' });
+      const latestSnap = await refreshData();
+      void syncFleetComplianceNotifications(latestSnap, currentUser, true);
+    },
+    [currentUser, pushToast, refreshData, syncFleetComplianceNotifications, writeAudit]
+  );
+
+  const deleteVehicle = useCallback(
+    async (id: string) => {
+      if (!canManageVehicles(currentUser)) return;
+      await deleteEntity('vehicles', id);
+      await writeAudit('HAPUS_KENDARAAN', 'Vehicles', id, 'Menghapus data kendaraan dinas');
+      await refreshData();
+    },
+    [currentUser, refreshData, writeAudit]
+  );
+
+  const saveEquipment = useCallback(
+    async (eq: Omit<Equipment, 'id'> & { id?: string }) => {
+      if (!canManageEquipment(currentUser)) return;
+      const item: Equipment = { ...eq, id: eq.id ?? uid('eq') };
+      await upsertEntity('equipment', item);
+      await writeAudit(eq.id ? 'UBAH_PERALATAN' : 'TAMBAH_PERALATAN', 'Equipment', item.id, `${item.nama} (${item.kode})`);
+      pushToast({ title: 'Peralatan Tersimpan', message: `${item.nama} (${item.kode})`, variant: 'success' });
+      await refreshData();
+    },
+    [currentUser, pushToast, refreshData, writeAudit]
+  );
+
+  const deleteEquipment = useCallback(
+    async (id: string) => {
+      if (!canManageEquipment(currentUser)) return;
+      await deleteEntity('equipment', id);
+      await writeAudit('HAPUS_PERALATAN', 'Equipment', id, 'Menghapus data peralatan elektronik');
+      await refreshData();
+    },
+    [currentUser, refreshData, writeAudit]
+  );
+
+  const saveDriver = useCallback(
+    async (driver: Omit<Driver, 'id'> & { id?: string }) => {
+      if (!canManageDrivers(currentUser)) return;
+      const item: Driver = { ...driver, id: driver.id ?? uid('drv') };
+      await upsertEntity('drivers', item);
+      await writeAudit(driver.id ? 'UBAH_DRIVER' : 'TAMBAH_DRIVER', 'Drivers', item.id, `${item.nama} (${item.noHp})`);
+      pushToast({ title: 'Data Pengemudi Tersimpan', message: `${item.nama} berhasil disimpan.`, variant: 'success' });
+      await refreshData();
+    },
+    [currentUser, pushToast, refreshData, writeAudit]
+  );
+
+  const deleteDriver = useCallback(
+    async (id: string) => {
+      if (!canManageDrivers(currentUser)) return;
+      await deleteEntity('drivers', id);
+      await writeAudit('HAPUS_DRIVER', 'Drivers', id, 'Menghapus data pengemudi');
+      await refreshData();
+    },
+    [currentUser, refreshData, writeAudit]
+  );
+
+  const updateUserAdmin = useCallback(
+    async (
+      userId: string,
+      patch: { role?: UserRole; unitId?: string; kewenanganAset?: AssetAuthority; status?: UserStatus; alasan?: string }
+    ) => {
+      if (!isAdmin(currentUser)) return;
+      const target = data.users.find((u) => u.id === userId);
+      if (!target) return;
+      const updated: User = {
+        ...target,
+        role: patch.role ?? target.role,
+        unitId: patch.unitId ?? target.unitId,
+        kewenanganAset: patch.kewenanganAset ?? target.kewenanganAset,
+        status: patch.status ?? target.status,
+      };
+      await upsertEntity('users', updated);
+      await writeAudit(
+        'KELOLA_USER',
+        'Users',
+        userId,
+        `${updated.nama}: role=${updated.role}, kewenangan=${updated.kewenanganAset}, status=${updated.status}`,
+        patch.alasan || ''
+      );
+      pushToast({ title: 'Akun Pengguna Diperbarui', message: `${updated.nama} (${updated.status})`, variant: 'success' });
+      await refreshData();
+    },
+    [currentUser, data.users, pushToast, refreshData, writeAudit]
+  );
+
+  const adminCreateUser = useCallback(
+    async (input: {
+      nama: string;
+      username: string;
+      email: string;
+      unitId: string;
+      role: UserRole;
+      kewenanganAset: AssetAuthority;
+      jabatan: string;
+      noHp: string;
+      status: UserStatus;
+      password: string;
+      fotoFile?: File | null;
+    }) => {
+      if (!isAdmin(currentUser)) {
+        return { ok: false, error: 'Akses ditolak. Hanya Administrator yang dapat menambah pengguna.' };
+      }
+      const cleanNama = input.nama.trim();
+      const cleanUser = input.username.trim().toLowerCase();
+      const cleanEmail = input.email.trim().toLowerCase();
+      if (!cleanNama || !cleanUser || !cleanEmail || input.password.length < 6) {
+        return { ok: false, error: 'Lengkapi nama, username, email, dan password minimal 6 karakter.' };
+      }
+      if (data.users.some((u) => u.username.toLowerCase() === cleanUser || u.email.toLowerCase() === cleanEmail)) {
+        return { ok: false, error: 'Username atau email sudah digunakan akun lain.' };
+      }
+
+      let fotoUrl = '';
+      if (input.fotoFile) {
+        if (!input.fotoFile.type.startsWith('image/')) {
+          return { ok: false, error: 'File foto harus berupa gambar (JPG, PNG, WebP).' };
+        }
+        if (input.fotoFile.size > 5 * 1024 * 1024) {
+          return { ok: false, error: 'Ukuran foto maksimal 5 MB.' };
+        }
+        const uploaded = await uploadImageToDriveOrDataUrl(input.fotoFile, data.settings, {
+          maxDim: 640,
+          quality: 0.84,
+        });
+        fotoUrl = uploaded.url;
+      }
+
+      const salt = generateSalt();
+      const passwordHash = await hashPassword(input.password, salt);
+      const newUser: User = {
+        id: uid('usr'),
+        username: cleanUser,
+        nama: cleanNama,
+        email: cleanEmail,
+        passwordHash,
+        salt,
+        role: input.role,
+        unitId: input.unitId || 'unit-umum',
+        kewenanganAset: input.role === 'PENGELOLA_ASET' ? input.kewenanganAset : 'NONE',
+        jabatan: input.jabatan.trim() || 'Pegawai',
+        noHp: input.noHp.trim(),
+        fotoUrl,
+        status: input.status || 'AKTIF',
+        createdAt: nowWibIso(),
+      };
+
+      await upsertEntity('users', newUser);
+      await writeAudit('TAMBAH_USER', 'Users', newUser.id, `Menambahkan akun ${newUser.nama} (@${newUser.username}) sebagai ${newUser.role}`);
+      pushToast({ title: 'Pengguna Baru Direkam', message: `${newUser.nama} berhasil ditambahkan.`, variant: 'success' });
+      await refreshData();
+      return { ok: true };
+    },
+    [currentUser, data.settings, data.users, pushToast, refreshData, writeAudit]
+  );
+
+  const adminUpdateUserProfile = useCallback(
+    async (
+      userId: string,
+      input: {
+        nama: string;
+        username: string;
+        email: string;
+        unitId: string;
+        role: UserRole;
+        kewenanganAset: AssetAuthority;
+        jabatan: string;
+        noHp: string;
+        status: UserStatus;
+        newPassword?: string;
+        fotoFile?: File | null;
+        removePhoto?: boolean;
+      }
+    ) => {
+      if (!currentUser || !isAdmin(currentUser)) {
+        return { ok: false, error: 'Akses ditolak. Hanya Administrator yang dapat mengubah data pengguna.' };
+      }
+      const target = data.users.find((u) => u.id === userId);
+      if (!target) {
+        return { ok: false, error: 'Akun pengguna tidak ditemukan.' };
+      }
+
+      const cleanNama = input.nama.trim();
+      const cleanUser = input.username.trim().toLowerCase();
+      const cleanEmail = input.email.trim().toLowerCase();
+      if (!cleanNama || !cleanUser || !cleanEmail) {
+        return { ok: false, error: 'Nama, username, dan email wajib diisi.' };
+      }
+      if (
+        data.users.some(
+          (u) => u.id !== userId && (u.username.toLowerCase() === cleanUser || u.email.toLowerCase() === cleanEmail)
+        )
+      ) {
+        return { ok: false, error: 'Username atau email sudah digunakan akun lain.' };
+      }
+      if (input.newPassword && input.newPassword.length < 6) {
+        return { ok: false, error: 'Password baru minimal 6 karakter.' };
+      }
+
+      if (userId === currentUser.id && (input.role !== 'ADMIN' || input.status !== 'AKTIF')) {
+        return { ok: false, error: 'Tidak dapat menurunkan role atau menonaktifkan akun Admin yang sedang login.' };
+      }
+
+      let fotoUrl = input.removePhoto ? '' : target.fotoUrl;
+      if (input.fotoFile) {
+        if (!input.fotoFile.type.startsWith('image/')) {
+          return { ok: false, error: 'File foto harus berupa gambar (JPG, PNG, WebP).' };
+        }
+        if (input.fotoFile.size > 5 * 1024 * 1024) {
+          return { ok: false, error: 'Ukuran foto maksimal 5 MB.' };
+        }
+        const uploaded = await uploadImageToDriveOrDataUrl(input.fotoFile, data.settings, {
+          maxDim: 640,
+          quality: 0.84,
+        });
+        fotoUrl = uploaded.url;
+      }
+
+      let salt = target.salt;
+      let passwordHash = target.passwordHash;
+      if (input.newPassword && input.newPassword.trim()) {
+        salt = generateSalt();
+        passwordHash = await hashPassword(input.newPassword, salt);
+      }
+
+      const updated: User = {
+        ...target,
+        nama: cleanNama,
+        username: cleanUser,
+        email: cleanEmail,
+        unitId: input.unitId || target.unitId,
+        role: input.role,
+        kewenanganAset: input.role === 'PENGELOLA_ASET' ? input.kewenanganAset : 'NONE',
+        jabatan: input.jabatan.trim() || 'Pegawai',
+        noHp: input.noHp.trim(),
+        status: input.status,
+        fotoUrl,
+        salt,
+        passwordHash,
+      };
+
+      await upsertEntity('users', updated);
+      await writeAudit('UBAH_USER', 'Users', updated.id, `Memperbarui data akun ${updated.nama} (@${updated.username}, role=${updated.role})`);
+      pushToast({ title: 'Data Pengguna Diperbarui', message: `${updated.nama} berhasil disimpan.`, variant: 'success' });
+      await refreshData();
+      return { ok: true };
+    },
+    [currentUser, data.settings, data.users, pushToast, refreshData, writeAudit]
+  );
+
+  const deleteUserAdmin = useCallback(
+    async (userId: string) => {
+      if (!currentUser || !isAdmin(currentUser)) {
+        return { ok: false, error: 'Akses ditolak. Hanya Administrator yang dapat menghapus pengguna.' };
+      }
+      if (userId === currentUser.id) {
+        return { ok: false, error: 'Tidak dapat menghapus akun Anda sendiri yang sedang login.' };
+      }
+      const target = data.users.find((u) => u.id === userId);
+      if (!target) {
+        return { ok: false, error: 'Akun pengguna tidak ditemukan.' };
+      }
+      const remainingActiveAdmins = data.users.filter(
+        (u) => u.id !== userId && u.role === 'ADMIN' && u.status === 'AKTIF'
+      );
+      if (target.role === 'ADMIN' && remainingActiveAdmins.length === 0) {
+        return { ok: false, error: 'Minimal harus terdapat satu akun Administrator aktif.' };
+      }
+
+      await deleteEntity('users', userId);
+      markDeletedUserId(userId);
+      await writeAudit('HAPUS_USER', 'Users', userId, `Menghapus akun ${target.nama} (@${target.username})`);
+      pushToast({ title: 'Pengguna Dihapus', message: `Akun ${target.nama} berhasil dihapus.`, variant: 'info' });
+      await refreshData();
+      return { ok: true };
+    },
+    [currentUser, data.users, pushToast, refreshData, writeAudit]
+  );
+
+  const saveUnit = useCallback(
+    async (unit: Omit<Unit, 'id'> & { id?: string }) => {
+      if (!isAdmin(currentUser)) return;
+      const item: Unit = { ...unit, id: unit.id ?? uid('unit') };
+      await upsertEntity('units', item);
+      await writeAudit(unit.id ? 'UBAH_UNIT' : 'TAMBAH_UNIT', 'Units', item.id, `${item.kode} - ${item.nama}`);
+      pushToast({ title: 'Unit Organisasi Tersimpan', message: item.nama, variant: 'success' });
+      await refreshData();
+    },
+    [currentUser, pushToast, refreshData, writeAudit]
+  );
+
+  const deleteUnit = useCallback(
+    async (id: string) => {
+      if (!isAdmin(currentUser)) {
+        return { ok: false, error: 'Akses ditolak. Khusus Administrator.' };
+      }
+      if (data.units.length <= 1) {
+        return { ok: false, error: 'Minimal harus tersisa satu unit organisasi.' };
+      }
+      const target = data.units.find((u) => u.id === id);
+      await deleteEntity('units', id);
+      await writeAudit('HAPUS_UNIT', 'Units', id, target ? `${target.kode} - ${target.nama}` : id);
+      pushToast({ title: 'Unit Organisasi Dihapus', message: target?.nama || 'Unit dihapus.', variant: 'info' });
+      await refreshData();
+      return { ok: true };
+    },
+    [currentUser, data.units, pushToast, refreshData, writeAudit]
+  );
+
+  const saveCategory = useCallback(
+    async (category: Omit<Category, 'id'> & { id?: string }) => {
+      if (!isAdmin(currentUser)) return;
+      const item: Category = { ...category, id: category.id ?? uid('cat') };
+      await upsertEntity('categories', item);
+      await writeAudit(category.id ? 'UBAH_KATEGORI' : 'TAMBAH_KATEGORI', 'Categories', item.id, item.nama);
+      pushToast({ title: 'Kategori Kegiatan Tersimpan', message: item.nama, variant: 'success' });
+      await refreshData();
+    },
+    [currentUser, pushToast, refreshData, writeAudit]
+  );
+
+  const deleteCategory = useCallback(
+    async (id: string) => {
+      if (!isAdmin(currentUser)) {
+        return { ok: false, error: 'Akses ditolak. Khusus Administrator.' };
+      }
+      if (data.categories.length <= 1) {
+        return { ok: false, error: 'Minimal harus tersisa satu kategori kegiatan.' };
+      }
+      const target = data.categories.find((c) => c.id === id);
+      await deleteEntity('categories', id);
+      await writeAudit('HAPUS_KATEGORI', 'Categories', id, target?.nama || id);
+      pushToast({ title: 'Kategori Dihapus', message: target?.nama || 'Kategori kegiatan dihapus.', variant: 'info' });
+      await refreshData();
+      return { ok: true };
+    },
+    [currentUser, data.categories, pushToast, refreshData, writeAudit]
+  );
+
+  const updateSettings = useCallback(
+    async (patch: Partial<AppSettings>) => {
+      if (!isAdmin(currentUser)) return;
+      const next: AppSettings = { ...data.settings, ...patch };
+      await saveAppSettings(next);
+      await writeAudit('UBAH_PENGATURAN', 'Settings', 'app_settings', 'Konfigurasi sistem diperbarui.');
+      pushToast({ title: 'Pengaturan Disimpan', message: 'Konfigurasi NAYAKA berhasil diperbarui.', variant: 'success' });
+      await refreshData();
+    },
+    [currentUser, data.settings, pushToast, refreshData, writeAudit]
+  );
+
+  const resetDemoData = useCallback(async () => {
+    if (!isAdmin(currentUser)) return;
+    const fresh = await resetDatabaseToSeed();
+    lastPullAtRef.current = 0;
+    setData(fresh);
+    const admin = fresh.users.find((u) => u.role === 'ADMIN') ?? fresh.users[0] ?? null;
+    setCurrentUser(admin);
+    try {
+      if (admin) localStorage.setItem(SESSION_KEY, admin.id);
+      else localStorage.removeItem(SESSION_KEY);
+    } catch {
+      // ignore
+    }
+    pushToast({ title: 'Database Direset', message: 'Seluruh data dikembalikan ke kondisi awal Kanwil DJPb Lampung.', variant: 'info' });
+  }, [currentUser, pushToast]);
+
+  const markNotificationRead = useCallback(
+    async (id: string) => {
+      const target = data.notifications.find((n) => n.id === id);
+      if (!target) return;
+      await upsertEntity('notifications', { ...target, isRead: true });
+      await refreshData();
+    },
+    [data.notifications, refreshData]
+  );
+
+  const markAllNotificationsRead = useCallback(async () => {
+    const unread = data.notifications.filter((n) => !n.isRead);
+    if (unread.length === 0) return;
+    await upsertManyEntities(
+      'notifications',
+      unread.map((n) => ({ ...n, isRead: true }))
+    );
+    await refreshData();
+  }, [data.notifications, refreshData]);
+
+  const unreadNotificationsCount = useMemo(() => {
+    if (!currentUser || isGuest(currentUser)) return 0;
+    return data.notifications.filter(
+      (n) =>
+        !n.isRead &&
+        (n.targetUserId === currentUser.id ||
+          n.targetRole === currentUser.role ||
+          n.targetRole === 'ALL' ||
+          currentUser.role === 'ADMIN')
+    ).length;
+  }, [currentUser, data.notifications]);
+
+  const value: NayakaContextValue = {
+    isBooting,
+    isDark,
+    toggleTheme,
+    currentUser,
+    activeMenu,
+    setActiveMenu: navigateMenu,
+    globalSearch,
+    setGlobalSearch,
+    data,
+    toasts,
+    dismissToast,
+    pushToast,
+    isSyncing,
+    syncNow,
+    login,
+    enterAsGuest,
+    quickSwitchUser,
+    logout,
+    registerUser,
+    requestPasswordReset,
+    confirmPasswordReset,
+    updateOwnProfilePhoto,
+    changeOwnPassword,
+    saveAgenda,
+    quickFlagAgenda,
+    duplicateAgendaNextDay,
+    deleteAgenda,
+    decideLeaderProposal,
+    delegateAgenda,
+    saveAgendaMinutes,
+    saveActionItem,
+    deleteActionItem,
+    saveAvailability,
+    decideAvailability,
+    deleteAvailability,
+    submitLoan,
+    approveOrRejectLoan,
+    cancelLoan,
+    recordDriverStartTrip,
+    recordDriverCompleteTrip,
+    recordEquipmentHandover,
+    saveMaintenance,
+    saveFuelLog,
+    deleteFuelLog,
+    saveVehicle,
+    deleteVehicle,
+    saveEquipment,
+    deleteEquipment,
+    saveDriver,
+    deleteDriver,
+    updateUserAdmin,
+    adminCreateUser,
+    adminUpdateUserProfile,
+    deleteUserAdmin,
+    saveUnit,
+    deleteUnit,
+    saveCategory,
+    deleteCategory,
+    updateSettings,
+    resetDemoData,
+    markNotificationRead,
+    markAllNotificationsRead,
+    unreadNotificationsCount,
+  };
+
+  return <NayakaContext.Provider value={value}>{children}</NayakaContext.Provider>;
+};
+
+export function useNayaka() {
+  const ctx = useContext(NayakaContext);
+  if (!ctx) throw new Error('useNayaka harus digunakan di dalam NayakaProvider');
+  return ctx;
+}

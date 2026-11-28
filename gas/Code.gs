@@ -1,0 +1,316 @@
+/**
+ * NAYAKA v2.0 — Google Apps Script Backend (gas/Code.gs)
+ * Kantor Wilayah Direktorat Jenderal Perbendaharaan Provinsi Lampung
+ * Zona Waktu Standar: WIB (Asia/Jakarta)
+ *
+ * Cara pakai:
+ * 1. Buka Google Spreadsheet baru -> Ekstensi -> Apps Script
+ * 2. Salin seluruh kode ini ke Code.gs
+ * 3. Jalankan fungsi inisiasiDatabaseLengkap() sekali untuk membuat 15 tab & data awal
+ * 4. Deploy -> Terapkan baru -> Aplikasi Web (Akses: Siapa saja) -> Salin URL ke menu Pengaturan NAYAKA
+ */
+
+var DRIVE_FOLDER_NAME = 'NAYAKA_Lampung_Storage';
+
+var SHEET_SCHEMAS = {
+  Users: ['id', 'username', 'nama', 'email', 'passwordHash', 'salt', 'role', 'unitId', 'kewenanganAset', 'jabatan', 'noHp', 'fotoUrl', 'status', 'resetCode', 'createdAt'],
+  Units: ['id', 'kode', 'nama', 'namaPimpinan', 'isActive'],
+  Categories: ['id', 'nama', 'warna', 'isActive'],
+  Agendas: ['id', 'batchId', 'tanggal', 'waktuMulai', 'waktuSelesai', 'judul', 'kategoriId', 'pimpinanIds', 'unitId', 'lokasi', 'tautanMeeting', 'tautanMateri', 'prioritas', 'status', 'statusUsulanPimpinan', 'catatanSekretaris', 'butuhMobilDinas', 'linkedLoanId', 'delegatedToUserId', 'delegatedToName', 'delegationNote', 'notulensi', 'createdBy', 'createdAt', 'updatedAt'],
+  Vehicles: ['id', 'kode', 'nama', 'nopol', 'jenis', 'kapasitas', 'tahun', 'kondisi', 'statusOperasional', 'odometerSaatIni', 'intervalServisKm', 'lastServiceKm', 'lastServiceDate', 'stnkJatuhTempo'],
+  Equipment: ['id', 'kode', 'nama', 'kategori', 'spesifikasi', 'serialNumber', 'kondisi', 'statusOperasional'],
+  Drivers: ['id', 'userId', 'nama', 'noHp', 'status'],
+  Loans: ['id', 'batchId', 'jenisPeminjaman', 'tanggal', 'waktuMulai', 'waktuSelesai', 'pemohonId', 'unitId', 'tujuanDaerah', 'alasanPenggunaan', 'jumlahPenumpang', 'vehicleId', 'equipmentIds', 'driverId', 'usulanDriverId', 'status', 'catatanApproval', 'approvedBy', 'createdAt'],
+  Handovers: ['id', 'loanId', 'driverId', 'odometerAwal', 'odometerAkhir', 'kondisiAwal', 'kondisiAkhir', 'kendala', 'buktiFotoUrl', 'waktuSerah', 'waktuKembali', 'petugasSerah', 'petugasTerima'],
+  Maintenance: ['id', 'asetTipe', 'asetId', 'jenisPemeliharaan', 'odometerServis', 'tanggalMulai', 'tanggalSelesai', 'deskripsi', 'biaya', 'status', 'dicatatOleh'],
+  FuelLogs: ['id', 'vehicleId', 'tanggal', 'jam', 'odometerKm', 'jenisBbm', 'liter', 'nominalBiaya', 'spbu', 'driverId', 'catatan', 'buktiFotoUrl', 'dicatatOlehId', 'dicatatOlehNama', 'createdAt'],
+  ActionItems: ['id', 'agendaId', 'judulTugas', 'picUserId', 'picNama', 'unitId', 'tenggat', 'status', 'catatan', 'createdBy', 'createdAt', 'updatedAt'],
+  Availabilities: ['id', 'subjekTipe', 'userId', 'driverId', 'subjekNama', 'unitId', 'jabatan', 'jenis', 'tanggalMulai', 'tanggalSelesai', 'sepanjangHari', 'waktuMulai', 'waktuSelesai', 'tujuanAtauKeterangan', 'nomorSuratTugas', 'penggantiNama', 'status', 'catatanApproval', 'approvedBy', 'createdBy', 'createdAt', 'updatedAt'],
+  Notifications: ['id', 'targetUserId', 'targetRole', 'judul', 'pesan', 'tipe', 'targetTab', 'targetRecordId', 'isRead', 'createdAt'],
+  AuditLog: ['id', 'timestamp', 'userId', 'userNama', 'role', 'aksi', 'entitas', 'recordId', 'alasan', 'detailPerubahan'],
+  Settings: ['key', 'value']
+};
+
+/**
+ * Mengambil sheet berdasarkan nama; otomatis membuat sheet & header jika belum ada (Auto-Provisioning).
+ */
+function getSheet(sheetName) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(sheetName);
+  var headers = SHEET_SCHEMAS[sheetName];
+  if (!sheet) {
+    sheet = ss.insertSheet(sheetName);
+    if (headers && headers.length > 0) {
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+      sheet.getRange(1, 1, 1, headers.length)
+        .setBackground('#092653')
+        .setFontColor('#FFFFFF')
+        .setFontWeight('bold');
+      sheet.setFrozenRows(1);
+    }
+  } else if (headers && headers.length > 0 && sheet.getLastColumn() > 0) {
+    // Sinkronkan kolom baru otomatis jika sheet sudah ada dari versi sebelumnya
+    var existingHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+    var missing = [];
+    for (var i = 0; i < headers.length; i++) {
+      if (existingHeaders.indexOf(headers[i]) === -1) {
+        missing.push(headers[i]);
+      }
+    }
+    if (missing.length > 0) {
+      var startCol = existingHeaders.length + 1;
+      sheet.getRange(1, startCol, 1, missing.length).setValues([missing]);
+      sheet.getRange(1, startCol, 1, missing.length)
+        .setBackground('#092653')
+        .setFontColor('#FFFFFF')
+        .setFontWeight('bold');
+    }
+  }
+  return sheet;
+}
+
+/**
+ * Menginisialisasi seluruh 15 tab database beserta header dan data awal (seed data).
+ */
+function inisiasiDatabaseLengkap() {
+  var names = Object.keys(SHEET_SCHEMAS);
+  for (var i = 0; i < names.length; i++) {
+    getSheet(names[i]);
+  }
+
+  var unitsSheet = getSheet('Units');
+  if (unitsSheet.getLastRow() <= 1) {
+    unitsSheet.getRange(2, 1, 6, 5).setValues([
+      ['unit-kanwil', 'KANWIL', 'Kepala Kantor Wilayah', 'Kepala Kanwil DJPb Lampung', true],
+      ['unit-umum', 'UMUM', 'Bagian Umum', 'Kepala Bagian Umum', true],
+      ['unit-ppa1', 'PPA I', 'Bidang PPA I', 'Kepala Bidang PPA I', true],
+      ['unit-ppa2', 'PPA II', 'Bidang PPA II', 'Kepala Bidang PPA II', true],
+      ['unit-skki', 'SKKI', 'Bidang SKKI', 'Kepala Bidang SKKI', true],
+      ['unit-papk', 'PAPK', 'Bidang PAPK', 'Kepala Bidang PAPK', true]
+    ]);
+  }
+
+  var catSheet = getSheet('Categories');
+  if (catSheet.getLastRow() <= 1) {
+    catSheet.getRange(2, 1, 5, 4).setValues([
+      ['cat-rakor', 'Rapat Koordinasi', '#092653', true],
+      ['cat-monev', 'Monitoring & Evaluasi', '#183D6B', true],
+      ['cat-kunker', 'Kunjungan Kerja', '#D9AA43', true],
+      ['cat-seremonial', 'Seremonial & FGD', '#0F766E', true],
+      ['cat-internal', 'Internal Kantor', '#475569', true]
+    ]);
+  }
+
+  var settingsSheet = getSheet('Settings');
+  if (settingsSheet.getLastRow() <= 1) {
+    settingsSheet.getRange(2, 1, 4, 2).setValues([
+      ['waAdminName', 'Admin TURT Kanwil Lampung'],
+      ['waAdminPhone', '6281270001234'],
+      ['meetingRooms', JSON.stringify(['Ruang Rapat Utama Lt. 2', 'Ruang Rapat Lantai 1', 'Aula Krakatau', 'Ruang Rapat Bidang PPA', 'Virtual / Zoom Meeting'])],
+      ['kopSignatoryName', 'Kepala Bagian Umum']
+    ]);
+  }
+
+  return { ok: true, message: 'Inisiasi 15 sheet NAYAKA selesai.' };
+}
+
+function sheetToObjects(sheetName) {
+  var sheet = getSheet(sheetName);
+  var data = sheet.getDataRange().getValues();
+  if (data.length <= 1) return [];
+  var headers = data[0];
+  var tz = 'Asia/Jakarta';
+  var dateCols = { tanggal: true, tanggalMulai: true, tanggalSelesai: true, tenggat: true, lastServiceDate: true, stnkJatuhTempo: true };
+  var timeCols = { waktuMulai: true, waktuSelesai: true, jam: true };
+  var arrayCols = { pimpinanIds: true, equipmentIds: true };
+  var rows = [];
+  for (var r = 1; r < data.length; r++) {
+    var obj = {};
+    for (var c = 0; c < headers.length; c++) {
+      var col = headers[c];
+      var val = data[r][c];
+      if (val instanceof Date) {
+        if (timeCols[col]) {
+          val = Utilities.formatDate(val, tz, 'HH:mm');
+        } else if (dateCols[col]) {
+          val = Utilities.formatDate(val, tz, 'yyyy-MM-dd');
+        } else {
+          val = val.toISOString();
+        }
+      } else if (typeof val === 'string' && (val.indexOf('[') === 0 || val.indexOf('{') === 0)) {
+        try {
+          val = JSON.parse(val);
+        } catch (e) {}
+      }
+      if (arrayCols[col] && !Array.isArray(val)) {
+        val = val ? String(val).split(',').map(function(s) { return s.trim(); }).filter(Boolean) : [];
+      }
+      obj[col] = val;
+    }
+    rows.push(obj);
+  }
+  return rows;
+}
+
+function upsertRow(sheetName, record) {
+  var sheet = getSheet(sheetName);
+  var headers = SHEET_SCHEMAS[sheetName];
+  if (!headers) throw new Error('Sheet tidak dikenal: ' + sheetName);
+  var keyField = sheetName === 'Settings' ? 'key' : 'id';
+  var keyVal = record[keyField];
+  var values = sheet.getDataRange().getValues();
+  var targetRow = -1;
+  var keyIdx = headers.indexOf(keyField);
+
+  for (var r = 1; r < values.length; r++) {
+    if (String(values[r][keyIdx]) === String(keyVal)) {
+      targetRow = r + 1;
+      break;
+    }
+  }
+
+  var rowValues = headers.map(function(h) {
+    var v = record[h];
+    if (v === undefined || v === null) return '';
+    if (typeof v === 'object') return JSON.stringify(v);
+    return v;
+  });
+
+  if (targetRow > 0) {
+    sheet.getRange(targetRow, 1, 1, headers.length).setValues([rowValues]);
+  } else {
+    sheet.appendRow(rowValues);
+  }
+  return record;
+}
+
+function deleteRowById(sheetName, idVal) {
+  var sheet = getSheet(sheetName);
+  var headers = SHEET_SCHEMAS[sheetName];
+  var keyField = sheetName === 'Settings' ? 'key' : 'id';
+  var keyIdx = headers.indexOf(keyField);
+  var values = sheet.getDataRange().getValues();
+  for (var r = values.length - 1; r >= 1; r--) {
+    if (String(values[r][keyIdx]) === String(idVal)) {
+      sheet.deleteRow(r + 1);
+      return true;
+    }
+  }
+  return false;
+}
+
+function timesOverlap(s1, e1, s2, e2) {
+  return s1 < e2 && s2 < e1;
+}
+
+function checkAgendaConflictServer(candidate) {
+  var agendas = sheetToObjects('Agendas');
+  var isVirtual = /virtual|zoom|gmeet|teams|online/i.test(String(candidate.lokasi || ''));
+  for (var i = 0; i < agendas.length; i++) {
+    var item = agendas[i];
+    if (String(item.id) === String(candidate.id)) continue;
+    if (item.status === 'DIBATALKAN' || item.status === 'DITUNDA') continue;
+    if (String(item.tanggal) !== String(candidate.tanggal)) continue;
+    if (!timesOverlap(candidate.waktuMulai, candidate.waktuSelesai, item.waktuMulai, item.waktuSelesai)) continue;
+
+    var candLeaders = Array.isArray(candidate.pimpinanIds) ? candidate.pimpinanIds : [];
+    var itemLeaders = Array.isArray(item.pimpinanIds) ? item.pimpinanIds : [];
+    for (var l = 0; l < candLeaders.length; l++) {
+      if (itemLeaders.indexOf(candLeaders[l]) !== -1) {
+        return 'Bentrok jadwal pimpinan pada ' + candidate.tanggal + ' (' + item.judul + ')';
+      }
+    }
+
+    var itemVirtual = /virtual|zoom|gmeet|teams|online/i.test(String(item.lokasi || ''));
+    if (!isVirtual && !itemVirtual && String(item.lokasi).toLowerCase() === String(candidate.lokasi).toLowerCase()) {
+      return 'Bentrok ruang rapat "' + candidate.lokasi + '" pada ' + candidate.tanggal + ' (' + item.judul + ')';
+    }
+  }
+  return null;
+}
+
+function uploadBase64ToDrive(base64Data, filename, mimeType) {
+  var folders = DriveApp.getFoldersByName(DRIVE_FOLDER_NAME);
+  var folder = folders.hasNext() ? folders.next() : DriveApp.createFolder(DRIVE_FOLDER_NAME);
+  var raw = base64Data.indexOf('base64,') !== -1 ? base64Data.split('base64,')[1] : base64Data;
+  var blob = Utilities.newBlob(Utilities.base64Decode(raw), mimeType || 'image/jpeg', filename || ('nayaka_' + Date.now() + '.jpg'));
+  var file = folder.createFile(blob);
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  return 'https://drive.google.com/thumbnail?id=' + file.getId() + '&sz=w1000';
+}
+
+function jsonResponse(payload) {
+  return ContentService
+    .createTextOutput(JSON.stringify(payload))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function doGet(e) {
+  try {
+    var action = (e && e.parameter && e.parameter.action) ? e.parameter.action : 'ping';
+    if (action === 'init') {
+      return jsonResponse(inisiasiDatabaseLengkap());
+    }
+    if (action === 'getAll') {
+      var result = {};
+      var names = Object.keys(SHEET_SCHEMAS);
+      for (var i = 0; i < names.length; i++) {
+        result[names[i]] = sheetToObjects(names[i]);
+      }
+      return jsonResponse({ ok: true, timestamp: new Date().toISOString(), data: result });
+    }
+    return jsonResponse({ ok: true, app: 'NAYAKA v2.0 GAS Backend', timezone: 'Asia/Jakarta' });
+  } catch (err) {
+    return jsonResponse({ ok: false, error: String(err) });
+  }
+}
+
+function doPost(e) {
+  try {
+    var body = JSON.parse(e.postData.contents || '{}');
+    var action = body.action || '';
+
+    if (action === 'init') {
+      return jsonResponse(inisiasiDatabaseLengkap());
+    }
+
+    if (action === 'upsert') {
+      if (body.sheet === 'Agendas' && body.record && body.record.status !== 'DIBATALKAN' && body.record.status !== 'DITUNDA') {
+        var conflict = checkAgendaConflictServer(body.record);
+        if (conflict) return jsonResponse({ ok: false, error: conflict });
+      }
+      var saved = upsertRow(body.sheet, body.record);
+      return jsonResponse({ ok: true, record: saved });
+    }
+
+    if (action === 'delete') {
+      var deleted = deleteRowById(body.sheet, body.id);
+      return jsonResponse({ ok: true, deleted: deleted });
+    }
+
+    if (action === 'syncBatch') {
+      var ops = Array.isArray(body.operations) ? body.operations : [];
+      var processed = 0;
+      for (var i = 0; i < ops.length; i++) {
+        var op = ops[i];
+        if (op.type === 'upsert') {
+          upsertRow(op.sheet, op.record);
+          processed++;
+        } else if (op.type === 'delete') {
+          deleteRowById(op.sheet, op.id);
+          processed++;
+        }
+      }
+      return jsonResponse({ ok: true, processed: processed });
+    }
+
+    if (action === 'uploadDriveFile') {
+      var url = uploadBase64ToDrive(body.base64Data, body.filename, body.mimeType);
+      return jsonResponse({ ok: true, url: url });
+    }
+
+    return jsonResponse({ ok: false, error: 'Aksi tidak dikenali: ' + action });
+  } catch (err) {
+    return jsonResponse({ ok: false, error: String(err) });
+  }
+}
