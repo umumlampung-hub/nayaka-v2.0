@@ -326,9 +326,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     <button
                       key={u.id}
                       type="button"
-                      onClick={() => {
-                        quickSwitchUser(u.id);
-                        onClose();
+                      disabled={busy}
+                      onClick={async () => {
+                        setAuthError('');
+                        setAuthSuccess('');
+                        setBusy(true);
+                        try {
+                          const res = await quickSwitchUser(u.id);
+                          if (res.ok) {
+                            onClose();
+                          } else {
+                            if (res.username) setUsername(res.username);
+                            setAuthError(res.error || 'Gagal beralih akun.');
+                          }
+                        } finally {
+                          setBusy(false);
+                        }
                       }}
                       className="flex items-center justify-between rounded-xl border border-[#E5EAF1] bg-[#F8FAFC] px-3 py-2 text-left transition-colors hover:border-[#092653] hover:bg-white dark:border-slate-800 dark:bg-slate-800/60 dark:hover:border-[#D9AA43]"
                     >

@@ -20,7 +20,7 @@ const SHARED_STATE_PATH = path.resolve(DATA_DIR, 'shared-state.json');
 
 const SESSION_COOKIE_NAME = 'nayaka_sid';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 hari
-const GAS_PULL_CACHE_TTL_MS = 15 * 1000; // 15 detik cache server agar tidak membebani kuota GAS
+const GAS_PULL_CACHE_TTL_MS = IS_VERCEL ? 0 : 3 * 1000; // Vercel serverless selalu baca langsung dari GAS
 
 function resolveSessionSecret(): string {
   const envSecret = (process.env.SESSION_SECRET || '').trim();
@@ -211,7 +211,7 @@ function persistSharedState(): void {
 
 export function validateGasWebAppUrl(rawUrl: unknown): string | null {
   if (typeof rawUrl !== 'string') return null;
-  const trimmed = rawUrl.trim();
+  const trimmed = rawUrl.trim().replace(/^['"]+|['"]+$/g, '').trim();
   if (!trimmed) return null;
   try {
     const parsed = new URL(trimmed);
@@ -220,7 +220,7 @@ export function validateGasWebAppUrl(rawUrl: unknown): string | null {
     if (host !== 'script.google.com' && host !== 'script.googleusercontent.com') {
       return null;
     }
-    if (!parsed.pathname.startsWith('/macros/s/')) {
+    if (!parsed.pathname.includes('/macros/') || !parsed.pathname.includes('/s/')) {
       return null;
     }
     return parsed.toString();
@@ -411,37 +411,55 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
   next();
 }
 
+function mapRowToStoredUser(row: Record<string, unknown>, seedMatch?: StoredUserRecord): StoredUserRecord {
+  const rowHash = row.passwordHash !== undefined && row.passwordHash !== null ? String(row.passwordHash) : '';
+  const rowSalt = row.salt !== undefined && row.salt !== null ? String(row.salt) : '';
+  return {
+    id: String(row.id),
+    username: String(row.username ?? seedMatch?.username ?? ''),
+    nama: String(row.nama ?? seedMatch?.nama ?? 'Pengguna'),
+    email: String(row.email ?? seedMatch?.email ?? ''),
+    passwordHash: rowHash || seedMatch?.passwordHash || '',
+    salt: rowSalt || seedMatch?.salt || '',
+    role: String(row.role ?? seedMatch?.role ?? 'PEGAWAI'),
+    unitId: String(row.unitId ?? seedMatch?.unitId ?? 'unit-umum'),
+    kewenanganAset: String(row.kewenanganAset ?? seedMatch?.kewenanganAset ?? 'NONE'),
+    jabatan: String(row.jabatan ?? seedMatch?.jabatan ?? 'Pegawai'),
+    noHp: String(row.noHp ?? seedMatch?.noHp ?? ''),
+    fotoUrl: String(row.fotoUrl ?? seedMatch?.fotoUrl ?? ''),
+    status: String(row.status ?? seedMatch?.status ?? 'AKTIF'),
+    resetCode: row.resetCode !== undefined && row.resetCode !== null ? String(row.resetCode) : seedMatch?.resetCode,
+    createdAt: String(row.createdAt ?? seedMatch?.createdAt ?? new Date().toISOString()),
+  };
+}
+
 function getEffectiveServerUsers(): StoredUserRecord[] {
   const stored = sharedState.sheets.Users as unknown as Array<Record<string, unknown>>;
-  const byId = new Map<string, StoredUserRecord>();
-  for (const su of serverSeedUsers) {
-    byId.set(su.id, su);
+  if (!stored || stored.length === 0) {
+    return [...serverSeedUsers];
   }
+
+  const seedById = new Map(serverSeedUsers.map((u) => [u.id, u]));
+  const result: StoredUserRecord[] = [];
   for (const row of stored) {
     if (!row || !row.id) continue;
     const id = String(row.id);
-    const seedMatch = byId.get(id);
-    const rowHash = row.passwordHash !== undefined && row.passwordHash !== null ? String(row.passwordHash) : '';
-    const rowSalt = row.salt !== undefined && row.salt !== null ? String(row.salt) : '';
-    byId.set(id, {
-      id,
-      username: String(row.username ?? seedMatch?.username ?? ''),
-      nama: String(row.nama ?? seedMatch?.nama ?? 'Pengguna'),
-      email: String(row.email ?? seedMatch?.email ?? ''),
-      passwordHash: rowHash || seedMatch?.passwordHash || '',
-      salt: rowSalt || seedMatch?.salt || '',
-      role: String(row.role ?? seedMatch?.role ?? 'PEGAWAI'),
-      unitId: String(row.unitId ?? seedMatch?.unitId ?? 'unit-umum'),
-      kewenanganAset: String(row.kewenanganAset ?? seedMatch?.kewenanganAset ?? 'NONE'),
-      jabatan: String(row.jabatan ?? seedMatch?.jabatan ?? 'Pegawai'),
-      noHp: String(row.noHp ?? seedMatch?.noHp ?? ''),
-      fotoUrl: String(row.fotoUrl ?? seedMatch?.fotoUrl ?? ''),
-      status: String(row.status ?? seedMatch?.status ?? 'AKTIF'),
-      resetCode: row.resetCode !== undefined && row.resetCode !== null ? String(row.resetCode) : seedMatch?.resetCode,
-      createdAt: String(row.createdAt ?? seedMatch?.createdAt ?? new Date().toISOString()),
-    });
+    result.push(mapRowToStoredUser(row, seedById.get(id)));
   }
-  return Array.from(byId.values());
+
+  if (result.length === 0) {
+    return [...serverSeedUsers];
+  }
+
+  // Jaring pengaman: pastikan selalu ada minimal 1 akun Administrator aktif jika sheet belum punya admin
+  const hasActiveAdmin = result.some((u) => u.role === 'ADMIN' && u.status === 'AKTIF');
+  if (!hasActiveAdmin) {
+    const defaultAdmin = serverSeedUsers.find((u) => u.role === 'ADMIN');
+    if (defaultAdmin && !result.some((u) => u.id === defaultAdmin.id || u.username === defaultAdmin.username)) {
+      result.unshift(defaultAdmin);
+    }
+  }
+  return result;
 }
 
 function sanitizeUserForClient(user: Record<string, unknown>): Record<string, unknown> {
@@ -464,7 +482,8 @@ function sanitizeSheetsForClient(
   for (const name of ALLOWED_SHEETS) {
     const rows = sheets[name] || [];
     if (name === 'Users') {
-      out[name] = rows.map(sanitizeUserForClient);
+      const effectiveUsers = rows.length > 0 ? rows : (getEffectiveServerUsers() as unknown as Array<Record<string, unknown>>);
+      out[name] = effectiveUsers.map(sanitizeUserForClient);
     } else if (name === 'Settings') {
       out[name] = sanitizeSettingsRows(rows);
     } else {
@@ -605,7 +624,6 @@ export async function pullFromGasToServerCache(force = false): Promise<{ ok: boo
       }
 
       const nextSheets = createEmptySheets();
-      let hasAnyRows = false;
       for (const name of ALLOWED_SHEETS) {
         const incomingRows = json.data[name];
         if (Array.isArray(incomingRows) && incomingRows.length > 0) {
@@ -613,7 +631,6 @@ export async function pullFromGasToServerCache(force = false): Promise<{ ok: boo
             (r): r is Record<string, unknown> => !!r && typeof r === 'object'
           );
           nextSheets[name] = name === 'Settings' ? sanitizeSettingsRows(cleanRows) : cleanRows;
-          if (nextSheets[name].length > 0) hasAnyRows = true;
         }
       }
 
@@ -622,7 +639,7 @@ export async function pullFromGasToServerCache(force = false): Promise<{ ok: boo
       const changed = prevJson !== nextJson;
 
       sharedState.sheets = nextSheets;
-      sharedState.hasRemoteOrClientData = sharedState.hasRemoteOrClientData || hasAnyRows;
+      sharedState.hasRemoteOrClientData = true;
       sharedState.lastGasSyncAt = new Date().toISOString();
       if (changed) {
         sharedState.version += 1;
@@ -696,7 +713,7 @@ export function createNayakaApiApp(): Express {
       res.json({ ok: true, authenticated: false });
       return;
     }
-    if (resolveEffectiveGasConfig().url && !sharedState.hasRemoteOrClientData) {
+    if (resolveEffectiveGasConfig().url) {
       await pullFromGasToServerCache(true);
     }
     const users = getEffectiveServerUsers();
@@ -729,7 +746,7 @@ export function createNayakaApiApp(): Express {
       return;
     }
 
-    if (resolveEffectiveGasConfig().url && !sharedState.hasRemoteOrClientData) {
+    if (resolveEffectiveGasConfig().url) {
       await pullFromGasToServerCache(true);
     }
 
@@ -767,6 +784,55 @@ export function createNayakaApiApp(): Express {
       ok: true,
       token,
       user: sanitizeUserForClient(user as unknown as Record<string, unknown>),
+    });
+  });
+
+  app.post('/api/auth/change-password', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const currentPassword = String(req.body?.currentPassword ?? '');
+    const newPassword = String(req.body?.newPassword ?? '');
+    if (!currentPassword || newPassword.length < 6) {
+      res.status(400).json({ ok: false, error: 'Password saat ini wajib diisi dan password baru minimal 6 karakter.' });
+      return;
+    }
+
+    if (resolveEffectiveGasConfig().url) {
+      await pullFromGasToServerCache(true);
+    }
+
+    const users = getEffectiveServerUsers();
+    const target = users.find((u) => u.id === req.authUser?.uid && u.status === 'AKTIF');
+    if (!target) {
+      res.status(404).json({ ok: false, error: 'Akun aktif tidak ditemukan.' });
+      return;
+    }
+    if (!verifyPasswordHash(currentPassword, target.salt, target.passwordHash)) {
+      res.status(400).json({ ok: false, error: 'Password saat ini tidak sesuai.' });
+      return;
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const passwordHash = sha256Password(newPassword, salt);
+    const updated = { ...target, salt, passwordHash } as unknown as Record<string, unknown>;
+
+    const cfg = resolveEffectiveGasConfig();
+    if (cfg.url) {
+      const gasRes = await forwardBatchToGas([{ type: 'upsert', sheet: 'Users', record: updated }]);
+      if (!gasRes.ok) {
+        res.status(502).json({ ok: false, error: gasRes.error || 'Gagal memperbarui password ke Google Sheets.' });
+        return;
+      }
+    }
+
+    upsertRecordInSharedState('Users', updated);
+    sharedState.version += 1;
+    sharedState.updatedAt = new Date().toISOString();
+    persistSharedState();
+    broadcastSseUpdate('password-changed');
+
+    res.json({
+      ok: true,
+      user: sanitizeUserForClient(updated),
+      data: sanitizeSheetsForClient(sharedState.sheets),
     });
   });
 
@@ -1018,7 +1084,15 @@ export function createNayakaApiApp(): Express {
     const force = req.query.force === '1' || req.query.force === 'true';
     const cfg = resolveEffectiveGasConfig();
     if (cfg.url) {
-      await pullFromGasToServerCache(force);
+      const pullRes = await pullFromGasToServerCache(force || IS_VERCEL);
+      if (!pullRes.ok && !sharedState.hasRemoteOrClientData) {
+        res.status(502).json({
+          ok: false,
+          gasConfigured: true,
+          error: pullRes.error || 'Gagal menarik data langsung dari Google Apps Script.',
+        });
+        return;
+      }
     }
 
     res.json({
@@ -1027,8 +1101,11 @@ export function createNayakaApiApp(): Express {
       updatedAt: sharedState.updatedAt,
       gasConfigured: Boolean(cfg.url),
       lastGasSyncAt: sharedState.lastGasSyncAt,
-      hasData: sharedState.hasRemoteOrClientData,
-      data: sharedState.hasRemoteOrClientData ? sanitizeSheetsForClient(sharedState.sheets) : null,
+      hasData: sharedState.hasRemoteOrClientData || Boolean(cfg.url),
+      data:
+        sharedState.hasRemoteOrClientData || Boolean(cfg.url)
+          ? sanitizeSheetsForClient(sharedState.sheets)
+          : null,
     });
   });
 
@@ -1059,20 +1136,30 @@ export function createNayakaApiApp(): Express {
   });
 
   app.post('/api/sync/push', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    if (resolveEffectiveGasConfig().url && !sharedState.hasRemoteOrClientData) {
-      await pullFromGasToServerCache(true);
-    }
-
+    const cfg = resolveEffectiveGasConfig();
     const rawOps = req.body?.operations;
     if (!Array.isArray(rawOps) || rawOps.length === 0) {
       res.json({
         ok: true,
         processed: 0,
         version: sharedState.version,
+        gasSynced: Boolean(cfg.url),
+        lastSyncedAt: sharedState.lastGasSyncAt,
         message: 'Semua data sudah tersinkronisasi.',
       });
       return;
     }
+
+    const touchesUsers = rawOps.some(
+      (item) => item && typeof item === 'object' && String((item as Record<string, unknown>).sheet ?? '') === 'Users'
+    );
+    if (cfg.url && (IS_VERCEL || !sharedState.hasRemoteOrClientData || touchesUsers)) {
+      await pullFromGasToServerCache(true);
+    }
+
+    // Snapshot sementara agar bila penerusan ke GAS gagal, sharedState tidak tercemar data belum tersimpan
+    const prevSheetsBackup = JSON.stringify(sharedState.sheets);
+    const prevHasData = sharedState.hasRemoteOrClientData;
 
     const sanitizedOps: Array<{
       type: 'upsert' | 'delete';
@@ -1103,29 +1190,32 @@ export function createNayakaApiApp(): Express {
     }
 
     if (sanitizedOps.length === 0) {
-      res.json({ ok: true, processed: 0, version: sharedState.version });
+      res.json({
+        ok: true,
+        processed: 0,
+        version: sharedState.version,
+        gasSynced: Boolean(cfg.url),
+        lastSyncedAt: sharedState.lastGasSyncAt,
+      });
       return;
     }
 
-    sharedState.version += 1;
-    sharedState.updatedAt = new Date().toISOString();
-    persistSharedState();
-
-    const cfg = resolveEffectiveGasConfig();
     if (cfg.url) {
       try {
         const gasRes = await forwardBatchToGas(sanitizedOps);
         if (!gasRes.ok) {
-          persistSharedState();
-          broadcastSseUpdate('client-push-cache-only');
+          sharedState.sheets = JSON.parse(prevSheetsBackup) as Record<string, Array<Record<string, unknown>>>;
+          sharedState.hasRemoteOrClientData = prevHasData;
           res.status(502).json({
             ok: false,
-            error: gasRes.error || 'Gagal meneruskan sinkronisasi ke Google Sheets.',
+            error: gasRes.error || 'Gagal menyimpan perubahan ke Google Sheets.',
             version: sharedState.version,
           });
           return;
         }
       } catch (err) {
+        sharedState.sheets = JSON.parse(prevSheetsBackup) as Record<string, Array<Record<string, unknown>>>;
+        sharedState.hasRemoteOrClientData = prevHasData;
         const msg = err instanceof Error ? err.message : 'Koneksi GAS gagal.';
         lastGasError = msg;
         res.status(502).json({ ok: false, error: `Koneksi GAS gagal: ${msg}`, version: sharedState.version });
@@ -1133,6 +1223,8 @@ export function createNayakaApiApp(): Express {
       }
     }
 
+    sharedState.version += 1;
+    sharedState.updatedAt = new Date().toISOString();
     persistSharedState();
     broadcastSseUpdate('client-push');
 
@@ -1141,15 +1233,17 @@ export function createNayakaApiApp(): Express {
       processed: sanitizedOps.length,
       version: sharedState.version,
       gasSynced: Boolean(cfg.url),
+      lastSyncedAt: sharedState.lastGasSyncAt,
+      data: sanitizeSheetsForClient(sharedState.sheets),
       message: cfg.url
-        ? `${sanitizedOps.length} perubahan berhasil disinkronkan ke server & Google Sheets.`
-        : `${sanitizedOps.length} perubahan berhasil disinkronkan ke server bersama (lintas perangkat).`,
+        ? `${sanitizedOps.length} perubahan berhasil disimpan langsung ke Google Sheets.`
+        : `${sanitizedOps.length} perubahan berhasil disimpan ke server bersama.`,
     });
   });
 
   // Endpoint publik khusus registrasi & reset password agar tetap tersinkron ke server & GAS
   app.post('/api/public/user-onboarding', async (req: Request, res: Response) => {
-    if (resolveEffectiveGasConfig().url && !sharedState.hasRemoteOrClientData) {
+    if (resolveEffectiveGasConfig().url) {
       await pullFromGasToServerCache(true);
     }
 

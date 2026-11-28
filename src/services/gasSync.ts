@@ -1,11 +1,10 @@
-import { AppSettings, SyncQueueItem } from '../types/nayaka';
+import { AppSettings } from '../types/nayaka';
 import { compressImageToDataUrl, normalizeImageUrl } from '../utils/imageUtils';
 import {
   clearStaticGasUrl,
-  clearSyncQueueItems,
   loadStaticGasUrl,
-  replaceAllFromRemote,
   saveStaticGasUrl,
+  SnapshotOperation,
 } from './db';
 
 export interface GasSyncResult {
@@ -17,6 +16,7 @@ export interface GasSyncResult {
   lastSyncedAt?: string | null;
   authRequired?: boolean;
   staticFallback?: boolean;
+  data?: Partial<Record<string, unknown[]>> | null;
 }
 
 export interface ServerGasStatus {
@@ -53,7 +53,7 @@ export async function safeParseJsonResponse<T = Record<string, unknown>>(
 }
 
 export function validateClientGasUrl(raw: string): string | null {
-  const trimmed = String(raw || '').trim();
+  const trimmed = String(raw || '').trim().replace(/^['"]+|['"]+$/g, '').trim();
   if (!trimmed) return null;
   try {
     const parsed = new URL(trimmed);
@@ -61,7 +61,7 @@ export function validateClientGasUrl(raw: string): string | null {
     if (parsed.protocol !== 'https:' || !allowedHosts.has(parsed.hostname.toLowerCase())) {
       return null;
     }
-    if (!parsed.pathname.includes('/macros/s/')) {
+    if (!parsed.pathname.includes('/macros/') || !parsed.pathname.includes('/s/')) {
       return null;
     }
     return parsed.toString();
@@ -96,7 +96,7 @@ function buildAuthHeaders(authToken: string | null, extra?: Record<string, strin
 
 async function pullDirectFromGasUrl(
   gasUrl: string
-): Promise<{ ok: boolean; error?: string; lastSyncedAt?: string }> {
+): Promise<{ ok: boolean; error?: string; lastSyncedAt?: string; data?: Partial<Record<string, unknown[]>> }> {
   try {
     const target = `${gasUrl}${gasUrl.includes('?') ? '&' : '?'}action=getAll`;
     const resp = await fetch(target, { method: 'GET', redirect: 'follow' });
@@ -115,8 +115,11 @@ async function pullDirectFromGasUrl(
             : `GAS merespons HTTP ${resp.status}`),
       };
     }
-    await replaceAllFromRemote(parsed.data.data);
-    return { ok: true, lastSyncedAt: new Date().toISOString() };
+    return {
+      ok: true,
+      lastSyncedAt: new Date().toISOString(),
+      data: parsed.data.data,
+    };
   } catch (err) {
     return {
       ok: false,
@@ -127,18 +130,12 @@ async function pullDirectFromGasUrl(
 
 async function pushDirectToGasUrl(
   gasUrl: string,
-  queue: SyncQueueItem[]
+  operations: SnapshotOperation[]
 ): Promise<GasSyncResult> {
-  const operations = queue
-    .filter((q) => !(q.sheet === 'Settings' && String((q.record as { key?: unknown } | undefined)?.key || '') === 'gasWebAppUrl'))
-    .map((q) =>
-      q.type === 'upsert'
-        ? { type: 'upsert', sheet: q.sheet, record: q.record }
-        : { type: 'delete', sheet: q.sheet, id: q.recordId }
-    );
-
-  if (operations.length === 0) {
-    await clearSyncQueueItems(queue.map((q) => q.id));
+  const filteredOps = operations.filter(
+    (op) => !(op.sheet === 'Settings' && String(op.record?.key ?? '') === 'gasWebAppUrl')
+  );
+  if (filteredOps.length === 0) {
     return { ok: true, message: 'Semua data sudah tersinkronisasi.', pushedCount: 0, staticFallback: true };
   }
 
@@ -147,7 +144,7 @@ async function pushDirectToGasUrl(
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       redirect: 'follow',
-      body: JSON.stringify({ action: 'syncBatch', operations }),
+      body: JSON.stringify({ action: 'syncBatch', operations: filteredOps }),
     });
     const parsed = await safeParseJsonResponse<{ ok?: boolean; processed?: number; error?: string }>(resp);
     if (!resp.ok || !parsed.isJson || !parsed.data?.ok) {
@@ -161,13 +158,13 @@ async function pushDirectToGasUrl(
             : `GAS merespons HTTP ${resp.status}`),
       };
     }
-    await clearSyncQueueItems(queue.map((q) => q.id));
     return {
       ok: true,
       staticFallback: true,
-      pushedCount: parsed.data.processed ?? operations.length,
+      pushedCount: parsed.data.processed ?? filteredOps.length,
       gasConfigured: true,
-      message: `${parsed.data.processed ?? operations.length} perubahan berhasil dikirim ke Google Sheets.`,
+      lastSyncedAt: new Date().toISOString(),
+      message: `${parsed.data.processed ?? filteredOps.length} perubahan berhasil disimpan ke Google Sheets.`,
     };
   } catch (err) {
     return {
@@ -200,7 +197,7 @@ export async function fetchServerGasStatus(): Promise<ServerGasStatus | null> {
     }>(resp);
 
     if (!resp.ok || !parsed.isJson || !parsed.data?.ok) {
-      const staticUrl = await loadStaticGasUrl();
+      const staticUrl = loadStaticGasUrl();
       return {
         backendAvailable: false,
         configured: Boolean(staticUrl),
@@ -216,7 +213,7 @@ export async function fetchServerGasStatus(): Promise<ServerGasStatus | null> {
     }
 
     // Backend server aktif: hapus fallback URL statis jika ada agar sumber tetap terpusat di server
-    void clearStaticGasUrl();
+    clearStaticGasUrl();
 
     const json = parsed.data;
     return {
@@ -276,7 +273,7 @@ export async function saveServerGasUrl(
       status?: Omit<ServerGasStatus, 'backendAvailable'>;
     }>(resp);
 
-    // Jika host ini statis (misalnya Shared App / preview tanpa backend /api/*), gunakan koneksi GAS langsung
+    // Jika host ini statis tanpa backend /api/*, gunakan koneksi GAS langsung
     if (!parsed.isJson) {
       const pullRes = await pullDirectFromGasUrl(validClientUrl);
       if (!pullRes.ok) {
@@ -286,7 +283,7 @@ export async function saveServerGasUrl(
           error: pullRes.error || 'Gagal menguji koneksi ke URL Google Apps Script.',
         };
       }
-      await saveStaticGasUrl(validClientUrl);
+      saveStaticGasUrl(validClientUrl);
       return {
         ok: true,
         staticFallback: true,
@@ -341,7 +338,7 @@ export async function clearServerGasUrl(
     });
     const parsed = await safeParseJsonResponse<{ ok?: boolean; message?: string; error?: string }>(resp);
     if (!parsed.isJson) {
-      await clearStaticGasUrl();
+      clearStaticGasUrl();
       return { ok: true, message: 'Koneksi GAS langsung pada preview statis diputuskan.' };
     }
     const json = parsed.data;
@@ -372,7 +369,7 @@ export async function testServerGasConnection(
     });
     const parsed = await safeParseJsonResponse<{ ok?: boolean; message?: string; error?: string }>(resp);
     if (!parsed.isJson) {
-      const staticUrl = await loadStaticGasUrl();
+      const staticUrl = loadStaticGasUrl();
       if (!staticUrl) {
         return {
           ok: false,
@@ -405,25 +402,21 @@ export async function testServerGasConnection(
   }
 }
 
-export async function pushSyncQueueToGas(
-  _settings: AppSettings,
-  queue: SyncQueueItem[],
+export async function commitOperationsToGas(
+  operations: SnapshotOperation[],
   authToken: string | null = null
 ): Promise<GasSyncResult> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return { ok: false, message: 'Perangkat sedang offline. Antrean akan dikirim saat online.' };
+    return {
+      ok: false,
+      message: 'Perangkat sedang offline. Sambungkan internet untuk menyimpan data langsung ke Google Sheets.',
+    };
   }
-  if (queue.length === 0) {
-    return { ok: true, message: 'Semua data sudah tersinkronisasi.', pushedCount: 0 };
+  if (operations.length === 0) {
+    return { ok: true, message: 'Tidak ada perubahan untuk dikirim.', pushedCount: 0 };
   }
 
   try {
-    const operations = queue.map((q) =>
-      q.type === 'upsert'
-        ? { type: 'upsert', sheet: q.sheet, record: q.record }
-        : { type: 'delete', sheet: q.sheet, id: q.recordId }
-    );
-
     const response = await fetch('/api/sync/push', {
       method: 'POST',
       credentials: 'include',
@@ -438,27 +431,28 @@ export async function pushSyncQueueToGas(
       processed?: number;
       version?: number;
       gasSynced?: boolean;
+      lastSyncedAt?: string | null;
+      data?: Partial<Record<string, unknown[]>>;
     }>(response);
 
-    // Jika host ini statis (misalnya preview tanpa endpoint /api/sync/push), fallback ke GAS langsung bila tersedia
     if (!parsed.isJson) {
-      const staticUrl = await loadStaticGasUrl();
+      const staticUrl = loadStaticGasUrl();
       if (!staticUrl) {
         return {
           ok: false,
           staticFallback: true,
           message:
-            'Server API tidak tersedia pada URL preview statis ini. Tempel URL Web App GAS di menu Pengaturan & Panduan (Konfigurasi Admin) untuk sinkronisasi langsung.',
+            'Server API tidak tersedia pada mode preview statis ini. Tempel URL Web App GAS di menu Pengaturan & Panduan (Konfigurasi Admin).',
         };
       }
-      return pushDirectToGasUrl(staticUrl, queue);
+      return pushDirectToGasUrl(staticUrl, operations);
     }
 
     if (response.status === 401 || response.status === 403) {
       return {
         ok: false,
         authRequired: true,
-        message: 'Sesi login server diperlukan untuk mengirim perubahan ke server & Google Sheets.',
+        message: 'Sesi login server kedaluwarsa. Masukkan password akun Anda untuk melanjutkan penyimpanan ke Google Sheets.',
       };
     }
 
@@ -467,28 +461,28 @@ export async function pushSyncQueueToGas(
       return { ok: false, message: json?.error || `Server merespons status HTTP ${response.status}` };
     }
 
-    await clearSyncQueueItems(queue.map((q) => q.id));
     return {
       ok: true,
-      message: json.message || `${json.processed ?? queue.length} perubahan berhasil disinkronkan.`,
-      pushedCount: json.processed ?? queue.length,
+      message: json.message || `${json.processed ?? operations.length} perubahan berhasil disimpan.`,
+      pushedCount: json.processed ?? operations.length,
       version: json.version,
       gasConfigured: json.gasSynced,
+      lastSyncedAt: json.lastSyncedAt || null,
+      data: json.data ?? null,
     };
   } catch (err) {
     return {
       ok: false,
-      message: `Koneksi sinkronisasi gagal: ${err instanceof Error ? err.message : 'Network error'}`,
+      message: `Koneksi penyimpanan ke server/GAS gagal: ${err instanceof Error ? err.message : 'Network error'}`,
     };
   }
 }
 
 export async function pullSnapshotFromGas(
-  _settings: AppSettings,
   options?: { force?: boolean }
 ): Promise<GasSyncResult> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return { ok: false, message: 'Perangkat sedang offline.' };
+    return { ok: false, message: 'Perangkat sedang offline. Sambungkan internet untuk memuat data terbaru dari Google Sheets.' };
   }
 
   try {
@@ -509,7 +503,7 @@ export async function pullSnapshotFromGas(
     }>(response);
 
     if (!parsed.isJson) {
-      const staticUrl = await loadStaticGasUrl();
+      const staticUrl = loadStaticGasUrl();
       if (!staticUrl) {
         return {
           ok: false,
@@ -526,6 +520,7 @@ export async function pullSnapshotFromGas(
         staticFallback: true,
         gasConfigured: true,
         lastSyncedAt: pullRes.lastSyncedAt || new Date().toISOString(),
+        data: pullRes.data ?? null,
         message: 'Data terbaru berhasil ditarik langsung dari Google Sheets.',
       };
     }
@@ -535,25 +530,67 @@ export async function pullSnapshotFromGas(
     }
     const json = parsed.data;
     if (json && json.ok) {
-      if (json.hasData && json.data) {
-        await replaceAllFromRemote(json.data);
-      }
       return {
         ok: true,
         version: Number(json.version || 1),
         gasConfigured: Boolean(json.gasConfigured),
         lastSyncedAt: json.lastGasSyncAt || null,
+        data: json.hasData && json.data ? json.data : null,
         message: json.gasConfigured
-          ? 'Data terbaru berhasil disinkronkan dari server & Google Sheets.'
-          : 'Data terbaru berhasil disinkronkan dari server bersama.',
+          ? 'Data terbaru berhasil dimuat langsung dari Google Sheets (GAS).'
+          : 'Data terbaru berhasil dimuat dari server bersama.',
       };
     }
     return { ok: false, message: json?.error || 'Respons server sinkronisasi tidak valid.' };
   } catch (err) {
     return {
       ok: false,
-      message: `Gagal menarik data sinkronisasi: ${err instanceof Error ? err.message : 'Network error'}`,
+      message: `Gagal menarik data dari Google Sheets: ${err instanceof Error ? err.message : 'Network error'}`,
     };
+  }
+}
+
+export async function changeServerPassword(
+  currentPassword: string,
+  newPassword: string,
+  authToken: string | null
+): Promise<{
+  ok: boolean;
+  error?: string;
+  authRequired?: boolean;
+  user?: Record<string, unknown>;
+  data?: Partial<Record<string, unknown[]>>;
+}> {
+  try {
+    const resp = await fetch('/api/auth/change-password', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+    const parsed = await safeParseJsonResponse<{
+      ok?: boolean;
+      error?: string;
+      user?: Record<string, unknown>;
+      data?: Partial<Record<string, unknown[]>>;
+    }>(resp);
+
+    if (!parsed.isJson) {
+      return { ok: false, error: 'Endpoint ubah password server tidak tersedia pada mode statis ini.' };
+    }
+    if (resp.status === 401 || resp.status === 403) {
+      return { ok: false, authRequired: true, error: parsed.data?.error || 'Sesi login kedaluwarsa.' };
+    }
+    if (!resp.ok || !parsed.data?.ok) {
+      return { ok: false, error: parsed.data?.error || 'Gagal memperbarui password.' };
+    }
+    return {
+      ok: true,
+      user: parsed.data.user,
+      data: parsed.data.data,
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Gagal menghubungi server.' };
   }
 }
 
@@ -585,7 +622,7 @@ export async function uploadImageToDriveOrDataUrl(
         return { url: normalizeImageUrl(String(parsed.data.url)), storedInDrive: true };
       }
       if (!parsed.isJson) {
-        const staticUrl = await loadStaticGasUrl();
+        const staticUrl = loadStaticGasUrl();
         if (staticUrl) {
           const directResp = await fetch(staticUrl, {
             method: 'POST',
@@ -605,7 +642,7 @@ export async function uploadImageToDriveOrDataUrl(
         }
       }
     } catch {
-      // Fallback ke data URL terkompresi di IndexedDB
+      // Fallback ke data URL terkompresi agar tetap terkirim ke Google Sheets
     }
   }
   return { url: compressed.compactDataUrl, storedInDrive: false };

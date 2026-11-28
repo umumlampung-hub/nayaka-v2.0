@@ -32,23 +32,24 @@ import {
   Vehicle,
 } from '../types/nayaka';
 import {
-  deleteEntity,
-  enqueueSettingsSync,
-  initializeAndLoadDb,
-  loadAllSnapshot,
-  markDeletedUserId,
+  applyOperationsToSnapshot,
+  buildSettingsOperations,
+  cleanupLegacyIndexedDb,
+  createEmptySnapshot,
+  EntityStoreName,
   NayakaSnapshot,
-  resetDatabaseToSeed,
-  saveAppSettings,
-  upsertEntity,
-  upsertManyEntities,
+  normalizeRemoteSnapshot,
+  SnapshotOperation,
+  STORE_TO_SHEET,
 } from '../services/db';
+import { createInitialSeedDataset } from '../services/seedData';
 import { detectAgendaConflicts, detectLoanConflicts, findAvailableVehicleAndDriver } from '../services/conflictEngine';
 import {
+  changeServerPassword,
   clearServerGasUrl,
+  commitOperationsToGas,
   fetchServerGasStatus,
   pullSnapshotFromGas,
-  pushSyncQueueToGas,
   safeParseJsonResponse,
   saveServerGasUrl,
   ServerGasStatus,
@@ -86,10 +87,10 @@ import {
 import { ToastItem } from '../components/common/ToastStack';
 
 const SESSION_KEY = 'nayaka_active_user_id';
+const SERVER_TOKEN_KEY = 'nayaka_server_token';
 const THEME_KEY = 'nayaka_theme_mode';
-const AUTO_PULL_INTERVAL_MS = 60 * 1000; // 1 menit fallback sinkronisasi berkala foreground
-const AUTO_PUSH_DEBOUNCE_MS = 1800; // 1.8 detik setelah ada perubahan lokal
-const RESUME_MIN_STALE_MS = 15 * 1000; // 15 detik jeda minimum saat kembali ke aplikasi
+const AUTO_PULL_INTERVAL_MS = 60 * 1000;
+const RESUME_MIN_STALE_MS = 15 * 1000;
 
 export interface IntegratedVehicleAllocation {
   vehicleId: string;
@@ -206,7 +207,7 @@ interface NayakaContextValue {
   // Auth
   login: (usernameOrEmail: string, password: string) => Promise<{ ok: boolean; error?: string }>;
   enterAsGuest: () => void;
-  quickSwitchUser: (userId: string) => void;
+  quickSwitchUser: (userId: string) => Promise<{ ok: boolean; username?: string; error?: string }>;
   logout: () => void;
   registerUser: (input: {
     nama: string;
@@ -346,6 +347,27 @@ function createGuestUser(): User {
   };
 }
 
+function readStoredServerToken(): string | null {
+  try {
+    const t = localStorage.getItem(SERVER_TOKEN_KEY);
+    return t && t.trim() ? t.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredServerToken(token: string | null): void {
+  try {
+    if (token && token.trim()) {
+      localStorage.setItem(SERVER_TOKEN_KEY, token.trim());
+    } else {
+      localStorage.removeItem(SERVER_TOKEN_KEY);
+    }
+  } catch {
+    // abaikan jika storage diblokir
+  }
+}
+
 export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [isBooting, setIsBooting] = useState(true);
   const [isDark, setIsDark] = useState<boolean>(() => {
@@ -355,33 +377,8 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       return false;
     }
   });
-  const [data, setData] = useState<NayakaSnapshot>({
-    users: [],
-    units: [],
-    categories: [],
-    agendas: [],
-    vehicles: [],
-    equipment: [],
-    drivers: [],
-    loans: [],
-    handovers: [],
-    maintenance: [],
-    fuelLogs: [],
-    actionItems: [],
-    availabilities: [],
-    notifications: [],
-    auditLogs: [],
-    settings: {
-      gasWebAppUrl: '',
-      waAdminName: 'Admin TURT',
-      waAdminPhone: '6281270001234',
-      meetingRooms: [],
-      kopSignatoryTitle: 'Kepala Bagian Umum',
-      kopSignatoryName: 'Budi Santoso, S.E., M.Ak.',
-      kopSignatoryNip: '19810412 200501 1 002',
-    },
-    syncQueue: [],
-  });
+  const [data, setData] = useState<NayakaSnapshot>(() => createEmptySnapshot());
+  const dataRef = useRef<NayakaSnapshot>(data);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [activeMenu, setActiveMenu] = useState<MenuViewId>('dashboard');
   const [globalSearch, setGlobalSearch] = useState('');
@@ -402,16 +399,26 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     updatedAt: '',
     hasSharedData: false,
   });
-  const authTokenRef = useRef<string | null>(null);
+
+  const authTokenRef = useRef<string | null>(readStoredServerToken());
   const pendingReauthActionRef = useRef<null | 'sync' | 'test-gas'>(null);
   const serverVersionRef = useRef<number>(1);
   const syncInFlightRef = useRef(false);
   const lastPullAtRef = useRef<number>(0);
-  const syncQueueLenRef = useRef<number>(0);
+
+  // Buffer operasi dalam memori untuk dikirim secara atomik per aksi ke GAS/Server (tanpa IndexedDB)
+  const stagedSnapshotRef = useRef<NayakaSnapshot | null>(null);
+  const stagedOpsRef = useRef<SnapshotOperation[]>([]);
+  const lastMutationErrorRef = useRef<string | null>(null);
 
   useEffect(() => {
-    syncQueueLenRef.current = data.syncQueue.length;
-  }, [data.syncQueue.length]);
+    dataRef.current = data;
+  }, [data]);
+
+  const persistAuthToken = useCallback((token: string | null) => {
+    authTokenRef.current = token;
+    writeStoredServerToken(token);
+  }, []);
 
   // Sinkronisasi class .dark pada <html>
   useEffect(() => {
@@ -442,15 +449,22 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }, 6000);
   }, []);
 
-  const refreshData = useCallback(async () => {
-    const snap = await loadAllSnapshot();
-    setData(snap);
-    setCurrentUser((prev) => {
-      if (!prev || prev.id === 'usr-tamu') return prev;
-      const updated = snap.users.find((u) => u.id === prev.id && u.status === 'AKTIF');
-      return updated ?? prev;
-    });
-    return snap;
+  const openReauthModal = useCallback(
+    (reason?: string, pendingAction?: 'sync' | 'test-gas') => {
+      pendingReauthActionRef.current = pendingAction ?? null;
+      setReauthReason(
+        reason ||
+          'Sesi login server belum aktif atau kedaluwarsa. Masukkan password akun Anda untuk melanjutkan penyimpanan ke server & Google Sheets.'
+      );
+      setReauthModalOpen(true);
+    },
+    []
+  );
+
+  const closeReauthModal = useCallback(() => {
+    pendingReauthActionRef.current = null;
+    setReauthModalOpen(false);
+    setReauthReason('');
   }, []);
 
   const refreshGasStatus = useCallback(async () => {
@@ -462,165 +476,154 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return status;
   }, []);
 
-  const bootstrapServerFromSnapshotIfNeeded = useCallback(async (snap: NayakaSnapshot) => {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    try {
-      await fetch('/api/sync/bootstrap', {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'NAYAKA',
-          ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
-        },
-        body: JSON.stringify({
-          sheets: {
-            Users: snap.users,
-            Units: snap.units,
-            Categories: snap.categories,
-            Agendas: snap.agendas,
-            Vehicles: snap.vehicles,
-            Equipment: snap.equipment,
-            Drivers: snap.drivers,
-            Loans: snap.loans,
-            Handovers: snap.handovers,
-            Maintenance: snap.maintenance,
-            FuelLogs: snap.fuelLogs,
-            ActionItems: snap.actionItems,
-            Availabilities: snap.availabilities,
-            Notifications: snap.notifications,
-            AuditLog: snap.auditLogs,
-          },
-        }),
-      });
-    } catch {
-      // ignore
+  // Helper staging in-memory (menggantikan IndexedDB agar 100% langsung commit ke GAS)
+  const ensureStagedSnapshot = (): NayakaSnapshot => {
+    return stagedSnapshotRef.current ?? dataRef.current;
+  };
+
+  const upsertEntity = async <T extends { id: string }>(
+    store: EntityStoreName,
+    record: T,
+    syncToRemote = true
+  ): Promise<void> => {
+    const op: SnapshotOperation = {
+      type: 'upsert',
+      sheet: STORE_TO_SHEET[store],
+      record: record as unknown as Record<string, unknown>,
+    };
+    stagedSnapshotRef.current = applyOperationsToSnapshot(ensureStagedSnapshot(), [op]);
+    if (syncToRemote) {
+      stagedOpsRef.current.push(op);
     }
+  };
+
+  const upsertManyEntities = async <T extends { id: string }>(
+    store: EntityStoreName,
+    records: T[],
+    syncToRemote = true
+  ): Promise<void> => {
+    if (records.length === 0) return;
+    const sheet = STORE_TO_SHEET[store];
+    const ops: SnapshotOperation[] = records.map((rec) => ({
+      type: 'upsert',
+      sheet,
+      record: rec as unknown as Record<string, unknown>,
+    }));
+    stagedSnapshotRef.current = applyOperationsToSnapshot(ensureStagedSnapshot(), ops);
+    if (syncToRemote) {
+      stagedOpsRef.current.push(...ops);
+    }
+  };
+
+  const deleteEntity = async (
+    store: EntityStoreName,
+    id: string,
+    syncToRemote = true
+  ): Promise<void> => {
+    const op: SnapshotOperation = {
+      type: 'delete',
+      sheet: STORE_TO_SHEET[store],
+      id,
+    };
+    stagedSnapshotRef.current = applyOperationsToSnapshot(ensureStagedSnapshot(), [op]);
+    if (syncToRemote) {
+      stagedOpsRef.current.push(op);
+    }
+  };
+
+  const saveAppSettings = async (settings: AppSettings): Promise<void> => {
+    const base = ensureStagedSnapshot();
+    stagedSnapshotRef.current = {
+      ...base,
+      settings: { ...settings, gasWebAppUrl: '' },
+    };
+  };
+
+  const enqueueSettingsSync = async (settings: AppSettings): Promise<void> => {
+    const ops = buildSettingsOperations(settings);
+    stagedSnapshotRef.current = applyOperationsToSnapshot(ensureStagedSnapshot(), ops);
+    stagedOpsRef.current.push(...ops);
+  };
+
+  const applySnapshotAndSyncUser = useCallback((nextSnap: NayakaSnapshot) => {
+    dataRef.current = nextSnap;
+    setData(nextSnap);
+    setCurrentUser((prev) => {
+      if (!prev || prev.id === 'usr-tamu') return prev;
+      const updated = nextSnap.users.find((u) => u.id === prev.id && u.status === 'AKTIF');
+      return updated ?? prev;
+    });
   }, []);
 
-  // Boot splash screen + inisialisasi IndexedDB + sinkronisasi awal dari server
-  useEffect(() => {
-    let active = true;
-    const boot = async () => {
-      const start = Date.now();
-      let snap = await initializeAndLoadDb();
+  const refreshData = useCallback(async (): Promise<NayakaSnapshot> => {
+    lastMutationErrorRef.current = null;
+    const ops = stagedOpsRef.current;
+    const stagedSnap = stagedSnapshotRef.current;
+    stagedOpsRef.current = [];
+    stagedSnapshotRef.current = null;
 
-      // Cek sesi cookie server & status sinkronisasi terpusat di server
-      if (typeof navigator === 'undefined' || navigator.onLine) {
-        try {
-          const [meResp, srvStatus] = await Promise.all([
-            fetch('/api/auth/me', { credentials: 'include' })
-              .then(async (r) => {
-                if (!r.ok) return null;
-                const parsed = await safeParseJsonResponse<{ authenticated?: boolean; token?: string }>(r);
-                return parsed.isJson ? parsed.data : null;
-              })
-              .catch(() => null),
-            fetchServerGasStatus(),
-          ]);
-          if (active && meResp?.authenticated) {
-            if (typeof meResp.token === 'string' && meResp.token) {
-              authTokenRef.current = meResp.token;
-            }
-            setServerAuthActive(true);
-          }
-          if (active && srvStatus) {
-            setGasStatus(srvStatus);
-            serverVersionRef.current = srvStatus.version;
-            if ((srvStatus.configured || srvStatus.hasSharedData) && snap.syncQueue.length === 0) {
-              const pullRes = await pullSnapshotFromGas(snap.settings);
-              if (pullRes.ok) {
-                lastPullAtRef.current = Date.now();
-                snap = await loadAllSnapshot();
-              }
-            }
-          }
-        } catch {
-          // Offline / server belum merespons: lanjutkan dengan IndexedDB lokal
-        }
-      }
-
-      const elapsed = Date.now() - start;
-      if (elapsed < 600) {
-        await new Promise((r) => setTimeout(r, 600 - elapsed));
-      }
-      if (!active) return;
-      if (snap.settings.lastSyncedAt) {
-        const parsed = Date.parse(snap.settings.lastSyncedAt);
-        if (!Number.isNaN(parsed)) {
-          lastPullAtRef.current = Math.max(lastPullAtRef.current, parsed);
-        }
-      }
-      setData(snap);
-
-      let resolvedUser: User | null = null;
+    if (ops.length > 0) {
+      setIsSyncing(true);
       try {
-        const savedUserId = localStorage.getItem(SESSION_KEY);
-        if (savedUserId) {
-          const found = snap.users.find((u) => u.id === savedUserId && u.status === 'AKTIF');
-          if (found) resolvedUser = found;
+        const res = await commitOperationsToGas(ops, authTokenRef.current);
+        if (!res.ok) {
+          lastMutationErrorRef.current = res.message;
+          if (res.authRequired) {
+            persistAuthToken(null);
+            setServerAuthActive(false);
+            openReauthModal(res.message, undefined);
+          } else {
+            pushToast({
+              title: 'Gagal Menyimpan ke Google Sheets',
+              message: res.message,
+              variant: 'error',
+            });
+          }
+          return dataRef.current;
         }
-      } catch {
-        // Abaikan jika storage diblokir
-      }
-      const activeUser = resolvedUser ?? createGuestUser();
-      setCurrentUser(activeUser);
-      setIsBooting(false);
-      if (resolvedUser && !isGuest(resolvedUser)) {
-        void syncFleetComplianceNotifications(snap, resolvedUser, true);
-      }
-    };
-    boot();
-    return () => {
-      active = false;
-    };
-  }, []);
 
-  const writeAudit = useCallback(
-    async (aksi: string, entitas: string, recordId: string, detailPerubahan: string, alasan = '') => {
-      const actor = currentUser;
-      const entry: AuditLogEntry = {
-        id: uid('aud'),
-        timestamp: nowWibIso(),
-        userId: actor?.id ?? 'system',
-        userNama: actor?.nama ?? 'Sistem',
-        role: actor?.role ?? 'ADMIN',
-        aksi,
-        entitas,
-        recordId,
-        alasan,
-        detailPerubahan,
-      };
-      await upsertEntity('auditLogs', entry);
-    },
-    [currentUser]
-  );
+        const syncedAt = res.lastSyncedAt || nowWibIso();
+        const nextSnap = res.data
+          ? normalizeRemoteSnapshot(res.data, stagedSnap?.settings ?? dataRef.current.settings, syncedAt)
+          : {
+              ...(stagedSnap ?? dataRef.current),
+              settings: {
+                ...(stagedSnap?.settings ?? dataRef.current.settings),
+                gasWebAppUrl: '',
+                lastSyncedAt: syncedAt,
+              },
+            };
 
-  const createNotification = useCallback(
-    async (notif: Omit<AppNotification, 'id' | 'isRead' | 'createdAt'>) => {
-      const record: AppNotification = {
-        ...notif,
-        id: uid('ntf'),
-        isRead: false,
-        createdAt: nowWibIso(),
-      };
-      await upsertEntity('notifications', record);
-      pushToast({
-        title: notif.judul,
-        message: notif.pesan,
-        variant: notif.tipe === 'BENTROK' ? 'warning' : 'info',
-        targetTab: notif.targetTab,
-      });
-    },
-    [pushToast]
-  );
+        lastPullAtRef.current = Date.now();
+        if (res.version) serverVersionRef.current = res.version;
+        setGasStatus((prev) => ({
+          ...prev,
+          version: res.version ?? prev.version,
+          lastSyncedAt: syncedAt,
+          lastError: null,
+          hasSharedData: true,
+        }));
+        applySnapshotAndSyncUser(nextSnap);
+        return nextSnap;
+      } finally {
+        setIsSyncing(false);
+      }
+    }
+
+    if (stagedSnap) {
+      applySnapshotAndSyncUser(stagedSnap);
+      return stagedSnap;
+    }
+    return dataRef.current;
+  }, [applySnapshotAndSyncUser, openReauthModal, persistAuthToken, pushToast]);
 
   const syncFleetComplianceNotifications = useCallback(
     async (snapOverride?: NayakaSnapshot, actorOverride?: User | null, showToast = false) => {
       const actor = actorOverride === undefined ? currentUser : actorOverride;
       if (!actor || isGuest(actor)) return;
+      if (actor.role !== 'ADMIN' && actor.role !== 'PENGELOLA_ASET') return;
 
-      const snap = snapOverride ?? (await loadAllSnapshot());
+      const snap = snapOverride ?? dataRef.current;
       const reports = buildAllFleetReports(
         snap.vehicles,
         snap.fuelLogs,
@@ -688,9 +691,8 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       if (newNotifs.length > 0) {
         await upsertManyEntities('notifications', newNotifs);
-        const latest = await loadAllSnapshot();
-        setData(latest);
-        if (showToast && (actor.role === 'ADMIN' || actor.role === 'PENGELOLA_ASET')) {
+        await refreshData();
+        if (showToast) {
           pushToast({
             title: `${newNotifs.length} Peringatan Armada`,
             message: newNotifs[0].pesan,
@@ -700,7 +702,176 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       }
     },
-    [currentUser, pushToast]
+    [currentUser, pushToast, refreshData]
+  );
+
+  // Boot splash screen + bersihkan IndexedDB lama + muat data langsung dari GAS/server
+  useEffect(() => {
+    let active = true;
+    const boot = async () => {
+      const start = Date.now();
+      cleanupLegacyIndexedDb();
+
+      let snap = createEmptySnapshot();
+      let srvStatus: ServerGasStatus | null = null;
+      let meResp: { authenticated?: boolean; token?: string; user?: User } | null = null;
+
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        try {
+          const storedToken = readStoredServerToken();
+          const meHeaders: Record<string, string> = {};
+          if (storedToken) meHeaders.Authorization = `Bearer ${storedToken}`;
+
+          const [meResult, statusResult, pullRes] = await Promise.all([
+            fetch('/api/auth/me', { credentials: 'include', headers: meHeaders })
+              .then(async (r) => {
+                if (!r.ok) return null;
+                const parsed = await safeParseJsonResponse<{
+                  authenticated?: boolean;
+                  token?: string;
+                  user?: User;
+                }>(r);
+                return parsed.isJson ? parsed.data : null;
+              })
+              .catch(() => null),
+            fetchServerGasStatus(),
+            pullSnapshotFromGas({ force: true }),
+          ]);
+
+          meResp = meResult;
+          srvStatus = statusResult;
+
+          if (active && srvStatus) {
+            setGasStatus(srvStatus);
+            serverVersionRef.current = srvStatus.version;
+          }
+
+          if (pullRes.ok && pullRes.data) {
+            lastPullAtRef.current = Date.now();
+            if (pullRes.version) serverVersionRef.current = pullRes.version;
+            snap = normalizeRemoteSnapshot(
+              pullRes.data,
+              snap.settings,
+              pullRes.lastSyncedAt || nowWibIso()
+            );
+          } else if (srvStatus?.configured && !pullRes.ok) {
+            if (active) {
+              pushToast({
+                title: 'Koneksi Google Sheets Terkendala',
+                message: pullRes.message,
+                variant: 'warning',
+              });
+            }
+          } else if (!srvStatus?.configured && !srvStatus?.hasSharedData) {
+            // Hanya gunakan data awal bila GAS & server bersama belum terisi sama sekali
+            snap = await createInitialSeedDataset();
+          }
+        } catch {
+          snap = await createInitialSeedDataset();
+        }
+      } else {
+        snap = await createInitialSeedDataset();
+      }
+
+      const elapsed = Date.now() - start;
+      if (elapsed < 500) {
+        await new Promise((r) => setTimeout(r, 500 - elapsed));
+      }
+      if (!active) return;
+
+      if (snap.settings.lastSyncedAt) {
+        const parsedTs = Date.parse(snap.settings.lastSyncedAt);
+        if (!Number.isNaN(parsedTs)) {
+          lastPullAtRef.current = Math.max(lastPullAtRef.current, parsedTs);
+        }
+      }
+
+      dataRef.current = snap;
+      setData(snap);
+
+      let resolvedUser: User | null = null;
+      if (srvStatus?.backendAvailable) {
+        if (meResp?.authenticated && meResp.user) {
+          if (typeof meResp.token === 'string' && meResp.token) {
+            persistAuthToken(meResp.token);
+          }
+          setServerAuthActive(true);
+          resolvedUser =
+            snap.users.find((u) => u.id === meResp?.user?.id && u.status === 'AKTIF') ??
+            meResp.user;
+        } else {
+          persistAuthToken(null);
+          setServerAuthActive(false);
+          try {
+            localStorage.removeItem(SESSION_KEY);
+          } catch {
+            // abaikan
+          }
+        }
+      } else {
+        // Fallback hanya untuk host statis tanpa server API
+        try {
+          const savedUserId = localStorage.getItem(SESSION_KEY);
+          if (savedUserId) {
+            const found = snap.users.find((u) => u.id === savedUserId && u.status === 'AKTIF');
+            if (found) resolvedUser = found;
+          }
+        } catch {
+          // abaikan
+        }
+      }
+
+      const activeUser = resolvedUser ?? createGuestUser();
+      setCurrentUser(activeUser);
+      setIsBooting(false);
+
+      if (resolvedUser && !isGuest(resolvedUser) && (meResp?.authenticated || !srvStatus?.backendAvailable)) {
+        void syncFleetComplianceNotifications(snap, resolvedUser, true);
+      }
+    };
+    void boot();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const writeAudit = useCallback(
+    async (aksi: string, entitas: string, recordId: string, detailPerubahan: string, alasan = '') => {
+      const actor = currentUser;
+      const entry: AuditLogEntry = {
+        id: uid('aud'),
+        timestamp: nowWibIso(),
+        userId: actor?.id ?? 'system',
+        userNama: actor?.nama ?? 'Sistem',
+        role: actor?.role ?? 'ADMIN',
+        aksi,
+        entitas,
+        recordId,
+        alasan,
+        detailPerubahan,
+      };
+      await upsertEntity('auditLogs', entry);
+    },
+    [currentUser]
+  );
+
+  const createNotification = useCallback(
+    async (notif: Omit<AppNotification, 'id' | 'isRead' | 'createdAt'>) => {
+      const record: AppNotification = {
+        ...notif,
+        id: uid('ntf'),
+        isRead: false,
+        createdAt: nowWibIso(),
+      };
+      await upsertEntity('notifications', record);
+      pushToast({
+        title: notif.judul,
+        message: notif.pesan,
+        variant: notif.tipe === 'BENTROK' ? 'warning' : 'info',
+        targetTab: notif.targetTab,
+      });
+    },
+    [pushToast]
   );
 
   const navigateMenu = useCallback(
@@ -714,41 +885,19 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [currentUser]
   );
 
-  const openReauthModal = useCallback(
-    (reason?: string, pendingAction?: 'sync' | 'test-gas') => {
-      pendingReauthActionRef.current = pendingAction ?? null;
-      setReauthReason(
-        reason ||
-          'Sesi login server belum aktif atau kedaluwarsa. Masukkan password akun Anda untuk menyinkronkan data dengan server & Google Sheets.'
-      );
-      setReauthModalOpen(true);
-    },
-    []
-  );
-
-  const closeReauthModal = useCallback(() => {
-    pendingReauthActionRef.current = null;
-    setReauthModalOpen(false);
-    setReauthReason('');
-  }, []);
-
+  // Tarik data terbaru langsung dari Google Sheets / Server (terbuka untuk seluruh pegawai & tamu tanpa verifikasi admin)
   const syncNow = useCallback(
     async (
-      direction: 'push' | 'pull' | 'both' = 'both',
+      _direction: 'push' | 'pull' | 'both' = 'pull',
       options?: { silent?: boolean; forcePull?: boolean }
     ) => {
       const silent = options?.silent ?? false;
-      const guestMode = isGuest(currentUser);
-      const canPush = !!currentUser && !guestMode;
-      if (!canPush && direction === 'push') return;
-
-      const latest = await loadAllSnapshot();
 
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        if (!silent && canPush) {
+        if (!silent) {
           pushToast({
             title: 'Perangkat Sedang Offline',
-            message: 'Perubahan tersimpan di IndexedDB lokal dan akan dikirim otomatis saat koneksi kembali.',
+            message: 'Sambungkan internet untuk memuat data terbaru dari Google Sheets.',
             variant: 'warning',
           });
         }
@@ -760,120 +909,53 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setIsSyncing(true);
 
       try {
-        let pushFailed = false;
+        const pullRes = await pullSnapshotFromGas({ force: options?.forcePull ?? !silent });
+        if (pullRes.ok) {
+          lastPullAtRef.current = Date.now();
+          if (pullRes.version) serverVersionRef.current = pullRes.version;
+          const syncedAt = pullRes.lastSyncedAt || nowWibIso();
 
-        if (canPush && (direction === 'push' || direction === 'both')) {
-          if (latest.syncQueue.length > 0) {
-            if (gasStatus.backendAvailable && !gasStatus.hasSharedData && !gasStatus.configured) {
-              await bootstrapServerFromSnapshotIfNeeded(latest);
-            }
-            const res = await pushSyncQueueToGas(latest.settings, latest.syncQueue, authTokenRef.current);
-            if (!res.ok) {
-              pushFailed = true;
-              if (res.authRequired) {
-                authTokenRef.current = null;
-                setServerAuthActive(false);
-                if (!silent) {
-                  openReauthModal(
-                    'Sesi login server belum aktif atau kedaluwarsa. Masukkan password akun Anda untuk mengirim antrean perubahan ke server & Google Sheets.',
-                    'sync'
-                  );
-                }
-              } else if (!silent) {
-                pushToast({
-                  title: 'Sinkronisasi Kirim Gagal',
-                  message: res.message,
-                  variant: 'warning',
-                });
-              }
-            } else {
-              if (res.version) serverVersionRef.current = res.version;
-              if ((res.pushedCount ?? 0) > 0 && !silent) {
-                pushToast({ title: 'Tersinkronisasi', message: res.message, variant: 'success' });
-              }
-            }
+          if (pullRes.data) {
+            const nextSnap = normalizeRemoteSnapshot(pullRes.data, dataRef.current.settings, syncedAt);
+            applySnapshotAndSyncUser(nextSnap);
           }
-        }
 
-        // Jangan tarik & timpa data lokal jika masih ada antrean lokal yang gagal terkirim
-        if (!pushFailed && (direction === 'pull' || direction === 'both')) {
-          const postPush = await loadAllSnapshot();
-          if (postPush.syncQueue.length === 0) {
-            const pullRes = await pullSnapshotFromGas(latest.settings, {
-              force: options?.forcePull ?? !silent,
+          if (!silent) {
+            pushToast({
+              title: 'Sinkronisasi Selesai',
+              message: pullRes.message,
+              variant: 'success',
             });
-            if (pullRes.ok) {
-              lastPullAtRef.current = Date.now();
-              if (pullRes.version) serverVersionRef.current = pullRes.version;
-              const updatedSettings: AppSettings = {
-                ...latest.settings,
-                gasWebAppUrl: '',
-                lastSyncedAt: pullRes.lastSyncedAt || nowWibIso(),
-              };
-              await saveAppSettings(updatedSettings);
-              if (!silent) {
-                pushToast({ title: 'Sinkronisasi Selesai', message: pullRes.message, variant: 'success' });
-              }
-            } else if (!silent && canPush) {
-              pushToast({ title: 'Tarik Data Server Gagal', message: pullRes.message, variant: 'warning' });
-            }
           }
+        } else if (!silent) {
+          pushToast({
+            title: 'Tarik Data Google Sheets Gagal',
+            message: pullRes.message,
+            variant: 'warning',
+          });
         }
 
         await refreshGasStatus();
-        await refreshData();
       } finally {
         syncInFlightRef.current = false;
         setIsSyncing(false);
       }
     },
-    [
-      bootstrapServerFromSnapshotIfNeeded,
-      currentUser,
-      gasStatus.backendAvailable,
-      gasStatus.configured,
-      gasStatus.hasSharedData,
-      openReauthModal,
-      pushToast,
-      refreshData,
-      refreshGasStatus,
-    ]
+    [applySnapshotAndSyncUser, pushToast, refreshGasStatus]
   );
 
-  // Auto-push (debounce 1.8 detik) saat ada perubahan lokal di syncQueue
-  useEffect(() => {
-    if (isBooting || !currentUser || isGuest(currentUser)) return;
-    if (data.syncQueue.length === 0) return;
-
-    const timer = window.setTimeout(() => {
-      if (typeof navigator === 'undefined' || navigator.onLine) {
-        void syncNow('push', { silent: true });
-      }
-    }, AUTO_PUSH_DEBOUNCE_MS);
-
-    return () => window.clearTimeout(timer);
-  }, [currentUser, data.syncQueue.length, isBooting, syncNow]);
-
-  // Sinkronisasi Realtime (SSE) + Pull berkala 1 menit + saat resume/online
+  // Sinkronisasi Realtime (SSE) + Pull berkala 1 menit + saat resume/online (untuk semua role termasuk Pegawai & Tamu)
   useEffect(() => {
     if (isBooting) return;
 
-    const canPush = !!currentUser && !isGuest(currentUser);
-    const runContextualSync = (forcePullIfStale: boolean) => {
+    const runContextualPull = () => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       if (document.visibilityState !== 'visible') return;
-
-      const hasPending = canPush && syncQueueLenRef.current > 0;
-      const isStale = Date.now() - lastPullAtRef.current >= RESUME_MIN_STALE_MS;
-
-      if (hasPending) {
-        void syncNow(isStale ? 'both' : 'push', { silent: true });
-      } else if (forcePullIfStale && isStale) {
-        void syncNow('pull', { silent: true });
+      if (Date.now() - lastPullAtRef.current >= RESUME_MIN_STALE_MS) {
+        void syncNow('pull', { silent: true, forcePull: true });
       }
     };
 
-    // Subscribe ke Server-Sent Events (SSE) agar perubahan dari browser/HP lain masuk secara realtime
     let eventSource: EventSource | null = null;
     if (
       gasStatus.backendAvailable &&
@@ -888,8 +970,6 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               type?: string;
               sseUnsupported?: boolean;
               version?: number;
-              gasConfigured?: boolean;
-              lastGasSyncAt?: string | null;
             };
             if (payload.sseUnsupported) {
               eventSource?.close();
@@ -899,34 +979,31 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             const incomingVer = Number(payload.version || 0);
             if (incomingVer > serverVersionRef.current) {
               serverVersionRef.current = incomingVer;
-              if (syncQueueLenRef.current === 0 || canPush) {
-                void syncNow(canPush && syncQueueLenRef.current > 0 ? 'both' : 'pull', { silent: true });
-              }
+              void syncNow('pull', { silent: true, forcePull: true });
             }
           } catch {
-            // abaikan payload non-JSON
+            // abaikan
           }
         });
       } catch {
-        // Fallback ke polling berkala jika SSE tidak tersedia
+        // Fallback ke interval polling
       }
     }
 
-    // Interval fallback setiap 1 menit hanya saat aplikasi aktif di foreground
     const intervalId = window.setInterval(() => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
       if (document.visibilityState !== 'visible') return;
-      void syncNow(canPush ? 'both' : 'pull', { silent: true, forcePull: gasStatus.configured });
+      void syncNow('pull', { silent: true, forcePull: gasStatus.configured });
     }, AUTO_PULL_INTERVAL_MS);
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        runContextualSync(true);
+        runContextualPull();
       }
     };
 
     const handleOnline = () => {
-      runContextualSync(true);
+      runContextualPull();
     };
 
     document.addEventListener('visibilitychange', handleVisibility);
@@ -938,7 +1015,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('online', handleOnline);
     };
-  }, [currentUser, gasStatus.backendAvailable, gasStatus.configured, isBooting, syncNow]);
+  }, [gasStatus.backendAvailable, gasStatus.configured, isBooting, syncNow]);
 
   // AUTH
   const performLogin = useCallback(
@@ -965,49 +1042,43 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             if (!resp.ok || !json?.ok || !json.user) {
               return { ok: false, error: json?.error || 'Gagal masuk ke sistem.' };
             }
-            authTokenRef.current = json.token || null;
+            persistAuthToken(json.token || null);
             setServerAuthActive(true);
 
-            const serverUser = json.user;
-            const localMatch = data.users.find((u) => u.id === serverUser.id);
-            const mergedUser: User = {
-              ...serverUser,
-              passwordHash: localMatch?.passwordHash || '',
-              salt: localMatch?.salt || '',
-            };
-            await upsertEntity('users', mergedUser, false);
-            setCurrentUser(mergedUser);
+            const loggedUser: User = json.user;
+            setCurrentUser(loggedUser);
             if (!options?.preserveMenu) {
               setActiveMenu('dashboard');
             }
             try {
-              localStorage.setItem(SESSION_KEY, mergedUser.id);
+              localStorage.setItem(SESSION_KEY, loggedUser.id);
             } catch {
               // ignore
             }
             if (!options?.quietToast) {
               pushToast({
-                title: `${getGreetingWib()}, ${mergedUser.nama}`,
-                message: `Masuk sebagai ${mergedUser.jabatan}`,
+                title: `${getGreetingWib()}, ${loggedUser.nama}`,
+                message: `Masuk sebagai ${loggedUser.jabatan}`,
                 variant: 'success',
               });
             }
-            void refreshData();
-            void syncFleetComplianceNotifications(undefined, mergedUser, true);
+            void syncNow('pull', { silent: true, forcePull: true });
+            if (loggedUser.role === 'ADMIN' || loggedUser.role === 'PENGELOLA_ASET') {
+              void syncFleetComplianceNotifications(undefined, loggedUser, true);
+            }
             return { ok: true };
           }
-          // Host statis mengembalikan non-JSON/404: lanjutkan verifikasi IndexedDB lokal
         } catch {
           if (options?.requireServer) {
             return { ok: false, error: 'Gagal terhubung ke server untuk verifikasi sesi.' };
           }
-          // Fallback ke verifikasi offline jika server tidak terjangkau
         }
       } else if (options?.requireServer && gasStatus.backendAvailable) {
         return { ok: false, error: 'Perangkat sedang offline. Sambungkan internet untuk verifikasi server.' };
       }
 
-      const user = data.users.find(
+      // Fallback hanya saat preview statis tanpa server API
+      const user = dataRef.current.users.find(
         (u) => u.username.toLowerCase() === key || u.email.toLowerCase() === key
       );
       if (!user) return { ok: false, error: 'Akun tidak ditemukan.' };
@@ -1036,10 +1107,12 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           variant: 'success',
         });
       }
-      void syncFleetComplianceNotifications(undefined, user, true);
+      if (user.role === 'ADMIN' || user.role === 'PENGELOLA_ASET') {
+        void syncFleetComplianceNotifications(undefined, user, true);
+      }
       return { ok: true };
     },
-    [data.users, gasStatus.backendAvailable, pushToast, refreshData, syncFleetComplianceNotifications]
+    [gasStatus.backendAvailable, persistAuthToken, pushToast, syncFleetComplianceNotifications, syncNow]
   );
 
   const login = useCallback(
@@ -1048,7 +1121,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   );
 
   const enterAsGuest = useCallback(() => {
-    authTokenRef.current = null;
+    persistAuthToken(null);
     setServerAuthActive(false);
     setCurrentUser(createGuestUser());
     setActiveMenu('dashboard');
@@ -1065,36 +1138,34 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       message: 'Akses langsung ke Dashboard, Kalender Pimpinan, dan Analitik Beban Waktu.',
       variant: 'info',
     });
-  }, [pushToast]);
+  }, [persistAuthToken, pushToast]);
 
   const quickSwitchUser = useCallback(
-    (userId: string) => {
-      const found = data.users.find((u) => u.id === userId && u.status === 'AKTIF');
-      if (!found) return;
-      authTokenRef.current = null;
-      setServerAuthActive(false);
-      if (typeof navigator === 'undefined' || navigator.onLine) {
-        void fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+    async (userId: string): Promise<{ ok: boolean; username?: string; error?: string }> => {
+      const found = dataRef.current.users.find((u) => u.id === userId && u.status === 'AKTIF');
+      if (!found) {
+        return { ok: false, error: 'Akun aktif tidak ditemukan.' };
       }
-      setCurrentUser(found);
-      setActiveMenu('dashboard');
-      try {
-        localStorage.setItem(SESSION_KEY, found.id);
-      } catch {
-        // ignore
+      const res = await performLogin(found.username, 'Nayaka2027!');
+      if (!res.ok) {
+        const errMsg =
+          res.error && res.error.toLowerCase().includes('password')
+            ? `Akun ${found.nama} telah memakai password khusus. Silakan login manual dengan password tersebut.`
+            : res.error || 'Gagal beralih akun.';
+        pushToast({
+          title: 'Login Manual Diperlukan',
+          message: errMsg,
+          variant: 'warning',
+        });
+        return { ok: false, username: found.username, error: errMsg };
       }
-      pushToast({
-        title: `Beralih Akun: ${found.nama}`,
-        message: `Peran aktif: ${found.jabatan} (Mode pratinjau peran lokal)`,
-        variant: 'info',
-      });
-      void syncFleetComplianceNotifications(undefined, found, true);
+      return { ok: true };
     },
-    [data.users, pushToast, syncFleetComplianceNotifications]
+    [performLogin, pushToast]
   );
 
   const logout = useCallback(() => {
-    authTokenRef.current = null;
+    persistAuthToken(null);
     setServerAuthActive(false);
     setCurrentUser(createGuestUser());
     setActiveMenu('dashboard');
@@ -1111,7 +1182,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       message: 'Anda kini berada pada Dashboard mode Tamu (Hanya-Baca).',
       variant: 'info',
     });
-  }, [pushToast]);
+  }, [persistAuthToken, pushToast]);
 
   const registerUser = useCallback(
     async (input: {
@@ -1173,32 +1244,45 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         createdAt: nowWibIso(),
       };
 
-      let sentToServer = false;
-      if (typeof navigator === 'undefined' || navigator.onLine) {
+      if (gasStatus.backendAvailable) {
         try {
           const resp = await fetch('/api/public/user-onboarding', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ action: 'register', record: newUser, notification: adminNotif }),
           });
-          if (resp.ok) sentToServer = true;
+          const parsed = await safeParseJsonResponse<{ ok?: boolean; error?: string }>(resp);
+          if (!resp.ok || !parsed.isJson || !parsed.data?.ok) {
+            return { ok: false, error: parsed.data?.error || 'Gagal mengirim pendaftaran ke server.' };
+          }
+          await syncNow('pull', { silent: true, forcePull: true });
+          pushToast({
+            title: adminNotif.judul,
+            message: adminNotif.pesan,
+            variant: 'info',
+            targetTab: 'kelola-user',
+          });
+          return { ok: true };
         } catch {
-          // fallback antrean lokal
+          return { ok: false, error: 'Gagal terhubung ke server pendaftaran.' };
         }
       }
 
-      await upsertEntity('users', newUser, !sentToServer);
-      await upsertEntity('notifications', adminNotif, !sentToServer);
+      await upsertEntity('users', newUser);
+      await upsertEntity('notifications', adminNotif);
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
       pushToast({
         title: adminNotif.judul,
         message: adminNotif.pesan,
         variant: 'info',
         targetTab: 'kelola-user',
       });
-      await refreshData();
       return { ok: true };
     },
-    [data.settings, data.users, pushToast, refreshData]
+    [data.settings, data.users, gasStatus.backendAvailable, pushToast, refreshData, syncNow]
   );
 
   const requestPasswordReset = useCallback(
@@ -1217,12 +1301,10 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             if (resp.ok && json?.ok) {
               return { ok: true, code: json.code };
             }
-            if (resp.status === 404) {
-              return { ok: false, error: json?.error || 'Email tidak ditemukan dalam database pengguna.' };
-            }
+            return { ok: false, error: json?.error || 'Email tidak ditemukan dalam database pengguna.' };
           }
         } catch {
-          // fallback lokal jika offline
+          return { ok: false, error: 'Gagal menghubungi server untuk verifikasi email.' };
         }
       }
 
@@ -1233,6 +1315,9 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const code = generateSecretResetCode();
       await upsertEntity('users', { ...target, resetCode: code });
       await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
       return { ok: true, code };
     },
     [data.users, gasStatus.backendAvailable, refreshData]
@@ -1255,13 +1340,13 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           if (parsed.isJson) {
             const json = parsed.data;
             if (resp.ok && json?.ok) {
-              await syncNow('pull', { silent: true });
+              await syncNow('pull', { silent: true, forcePull: true });
               return { ok: true };
             }
             return { ok: false, error: json?.error || 'Reset password gagal.' };
           }
         } catch {
-          // fallback lokal jika offline
+          return { ok: false, error: 'Gagal menghubungi server saat menyimpan password baru.' };
         }
       }
 
@@ -1274,6 +1359,9 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       await upsertEntity('users', { ...target, salt, passwordHash, resetCode: '' });
       await writeAudit('RESET_PASSWORD', 'Users', target.id, `Password akun ${target.username} diperbarui via kode rahasia.`);
       await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
       return { ok: true };
     },
     [data.users, gasStatus.backendAvailable, refreshData, syncNow, writeAudit]
@@ -1297,14 +1385,17 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
       const updatedUser: User = { ...currentUser, fotoUrl: uploaded.url };
       await upsertEntity('users', updatedUser);
-      setCurrentUser(updatedUser);
       await writeAudit('UBAH_FOTO_PROFIL', 'Users', currentUser.id, `${currentUser.nama} memperbarui foto profil.`);
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      setCurrentUser(updatedUser);
       pushToast({
         title: 'Foto Profil Diperbarui',
-        message: 'Foto profil Anda berhasil disimpan.',
+        message: 'Foto profil Anda berhasil disimpan ke Google Sheets.',
         variant: 'success',
       });
-      await refreshData();
       return { ok: true };
     },
     [currentUser, data.settings, pushToast, refreshData, writeAudit]
@@ -1318,6 +1409,32 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (newPassword.length < 6) {
         return { ok: false, error: 'Password baru minimal 6 karakter.' };
       }
+
+      if (gasStatus.backendAvailable) {
+        const res = await changeServerPassword(currentPassword, newPassword, authTokenRef.current);
+        if (res.authRequired) {
+          persistAuthToken(null);
+          setServerAuthActive(false);
+          openReauthModal(res.error || 'Sesi login kedaluwarsa. Masukkan password akun Anda.', undefined);
+          return { ok: false, error: res.error };
+        }
+        if (!res.ok) {
+          return { ok: false, error: res.error || 'Gagal memperbarui password.' };
+        }
+        if (res.data) {
+          const nextSnap = normalizeRemoteSnapshot(res.data, dataRef.current.settings, nowWibIso());
+          applySnapshotAndSyncUser(nextSnap);
+        }
+        await writeAudit('UBAH_PASSWORD', 'Users', currentUser.id, `${currentUser.nama} memperbarui password akun.`);
+        await refreshData();
+        pushToast({
+          title: 'Password Diperbarui',
+          message: 'Password baru Anda berhasil disimpan ke Google Sheets.',
+          variant: 'success',
+        });
+        return { ok: true };
+      }
+
       const valid = await verifyPassword(currentPassword, currentUser.salt, currentUser.passwordHash);
       if (!valid) {
         return { ok: false, error: 'Password saat ini tidak sesuai.' };
@@ -1326,17 +1443,20 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const passwordHash = await hashPassword(newPassword, salt);
       const updatedUser: User = { ...currentUser, salt, passwordHash };
       await upsertEntity('users', updatedUser);
-      setCurrentUser(updatedUser);
       await writeAudit('UBAH_PASSWORD', 'Users', currentUser.id, `${currentUser.nama} memperbarui password akun.`);
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      setCurrentUser(updatedUser);
       pushToast({
         title: 'Password Diperbarui',
         message: 'Password baru Anda berhasil disimpan.',
         variant: 'success',
       });
-      await refreshData();
       return { ok: true };
     },
-    [currentUser, pushToast, refreshData, writeAudit]
+    [applySnapshotAndSyncUser, currentUser, gasStatus.backendAvailable, openReauthModal, persistAuthToken, pushToast, refreshData, writeAudit]
   );
 
   // AGENDAS
@@ -1498,7 +1618,6 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       } else {
         let nextLinkedLoanId: string | undefined = existingAgenda?.linkedLoanId;
         if (!payload.butuhMobilDinas && hasActiveLinkedLoan && existingLinkedLoan) {
-          // User membatalkan alokasi mobil dinas saat mengedit agenda
           loansToSave.push({ ...existingLinkedLoan, status: 'DIBATALKAN' });
           nextLinkedLoanId = undefined;
         } else if (payload.butuhMobilDinas && hasActiveLinkedLoan && existingLinkedLoan) {
@@ -1613,18 +1732,24 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             targetRecordId: agendasToSave[0].id,
           });
         }
-      } else {
+      }
+
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+
+      if (payload.statusUsulanPimpinan !== 'USULAN') {
         pushToast({
           title: payload.id ? 'Agenda Diperbarui' : 'Agenda Tersimpan',
           message:
             loansToSave.length > 0
               ? `${agendasToSave.length} agenda & alokasi mobil dinas otomatis disetujui.`
-              : `${agendasToSave.length} jadwal agenda berhasil direkam tanpa benturan.`,
+              : `${agendasToSave.length} jadwal agenda berhasil disimpan ke Google Sheets.`,
           variant: 'success',
         });
       }
 
-      await refreshData();
       return { ok: true, createdIds: agendasToSave.map((a) => a.id) };
     },
     [createNotification, currentUser, data.agendas, data.availabilities, data.drivers, data.loans, data.units, data.users, data.vehicles, pushToast, refreshData, writeAudit]
@@ -1636,12 +1761,14 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (!target || !canQuickFlagAgenda(currentUser, target)) return;
       await upsertEntity('agendas', { ...target, status, updatedAt: nowWibIso() });
       await writeAudit('UBAH_STATUS_AGENDA', 'Agendas', agendaId, `Status agenda "${target.judul}" -> ${status}`, reason);
-      pushToast({
-        title: 'Status Agenda Diperbarui',
-        message: `"${target.judul}" ditandai sebagai ${status}.`,
-        variant: 'success',
-      });
       await refreshData();
+      if (!lastMutationErrorRef.current) {
+        pushToast({
+          title: 'Status Agenda Diperbarui',
+          message: `"${target.judul}" ditandai sebagai ${status}.`,
+          variant: 'success',
+        });
+      }
     },
     [currentUser, data.agendas, pushToast, refreshData, writeAudit]
   );
@@ -1683,8 +1810,11 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       };
       await upsertEntity('agendas', copy);
       await writeAudit('DUPLIKASI_AGENDA', 'Agendas', copy.id, `Duplikasi "${source.judul}" ke ${nextDate}`);
-      pushToast({ title: 'Agenda Diduplikasi', message: `Salinan dibuat untuk tanggal ${nextDate}.`, variant: 'success' });
       await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({ title: 'Agenda Diduplikasi', message: `Salinan dibuat untuk tanggal ${nextDate}.`, variant: 'success' });
       return { ok: true };
     },
     [currentUser, data.agendas, data.units, pushToast, refreshData, writeAudit]
@@ -1702,8 +1832,10 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       }
       await writeAudit('HAPUS_AGENDA', 'Agendas', agendaId, `Menghapus agenda "${target.judul}"`, reason);
-      pushToast({ title: 'Agenda Dihapus', message: 'Catatan agenda telah dihapus dari sistem.', variant: 'info' });
       await refreshData();
+      if (!lastMutationErrorRef.current) {
+        pushToast({ title: 'Agenda Dihapus', message: 'Catatan agenda telah dihapus dari sistem.', variant: 'info' });
+      }
     },
     [currentUser, data.agendas, data.loans, pushToast, refreshData, writeAudit]
   );
@@ -1769,14 +1901,16 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           targetRecordId: agendaId,
         });
       }
-      pushToast({
-        title: cleanName ? 'Perwakilan Ditugaskan' : 'Delegasi Dibatalkan',
-        message: cleanName
-          ? `Agenda "${target.judul}" diwakilkan kepada ${cleanName}.`
-          : 'Penugasan perwakilan dihapus.',
-        variant: 'success',
-      });
       await refreshData();
+      if (!lastMutationErrorRef.current) {
+        pushToast({
+          title: cleanName ? 'Perwakilan Ditugaskan' : 'Delegasi Dibatalkan',
+          message: cleanName
+            ? `Agenda "${target.judul}" diwakilkan kepada ${cleanName}.`
+            : 'Penugasan perwakilan dihapus.',
+          variant: 'success',
+        });
+      }
     },
     [createNotification, currentUser, data.agendas, pushToast, refreshData, writeAudit]
   );
@@ -1791,12 +1925,14 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         updatedAt: nowWibIso(),
       });
       await writeAudit('SIMPAN_NOTULENSI', 'Agendas', agendaId, `Notulensi agenda "${target.judul}" diperbarui.`);
-      pushToast({
-        title: 'Notulensi Tersimpan',
-        message: `Catatan hasil rapat "${target.judul}" berhasil disimpan.`,
-        variant: 'success',
-      });
       await refreshData();
+      if (!lastMutationErrorRef.current) {
+        pushToast({
+          title: 'Notulensi Tersimpan',
+          message: `Catatan hasil rapat "${target.judul}" berhasil disimpan.`,
+          variant: 'success',
+        });
+      }
     },
     [currentUser, data.agendas, pushToast, refreshData, writeAudit]
   );
@@ -1858,12 +1994,14 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           targetRecordId: record.agendaId,
         });
       }
-      pushToast({
-        title: existing ? 'Tindak Lanjut Diperbarui' : 'Tindak Lanjut Ditambahkan',
-        message: `"${record.judulTugas}" (${record.status}).`,
-        variant: 'success',
-      });
       await refreshData();
+      if (!lastMutationErrorRef.current) {
+        pushToast({
+          title: existing ? 'Tindak Lanjut Diperbarui' : 'Tindak Lanjut Ditambahkan',
+          message: `"${record.judulTugas}" (${record.status}).`,
+          variant: 'success',
+        });
+      }
     },
     [createNotification, currentUser, data.actionItems, data.agendas, pushToast, refreshData, writeAudit]
   );
@@ -1880,8 +2018,10 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (!allowDelete) return;
       await deleteEntity('actionItems', actionItemId);
       await writeAudit('HAPUS_TINDAK_LANJUT', 'ActionItems', actionItemId, `Menghapus tindak lanjut "${existing.judulTugas}"`);
-      pushToast({ title: 'Tindak Lanjut Dihapus', message: 'Item tindak lanjut telah dihapus.', variant: 'info' });
       await refreshData();
+      if (!lastMutationErrorRef.current) {
+        pushToast({ title: 'Tindak Lanjut Dihapus', message: 'Item tindak lanjut telah dihapus.', variant: 'info' });
+      }
     },
     [currentUser, data.actionItems, data.agendas, pushToast, refreshData, writeAudit]
   );
@@ -2027,12 +2167,16 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         });
       }
 
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+
       pushToast({
         title: payload.id ? 'Catatan Ketersediaan Diperbarui' : 'Catatan Ketersediaan Disimpan',
         message: `${record.subjekNama} · ${kindLabel} (${record.status === 'MENUNGGU' ? 'Menunggu Persetujuan' : 'Disetujui'}).`,
         variant: 'success',
       });
-      await refreshData();
       return { ok: true };
     },
     [createNotification, currentUser, data.availabilities, data.drivers, data.users, pushToast, refreshData, writeAudit]
@@ -2090,12 +2234,16 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         });
       }
 
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+
       pushToast({
         title: `Pengajuan ${decision === 'DISETUJUI' ? 'Disetujui' : 'Ditolak'}`,
         message: `${updated.subjekNama} · ${kindLabel}.`,
         variant: decision === 'DISETUJUI' ? 'success' : 'info',
       });
-      await refreshData();
       return { ok: true };
     },
     [createNotification, currentUser, data.availabilities, data.drivers, pushToast, refreshData, writeAudit]
@@ -2112,12 +2260,14 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         id,
         `Menghapus catatan ${AVAILABILITY_KIND_LABELS[target.jenis] ?? target.jenis} atas nama ${target.subjekNama}`
       );
-      pushToast({
-        title: 'Catatan Dihapus',
-        message: `Catatan ketersediaan ${target.subjekNama} telah dihapus.`,
-        variant: 'info',
-      });
       await refreshData();
+      if (!lastMutationErrorRef.current) {
+        pushToast({
+          title: 'Catatan Dihapus',
+          message: `Catatan ketersediaan ${target.subjekNama} telah dihapus.`,
+          variant: 'info',
+        });
+      }
     },
     [currentUser, data.availabilities, pushToast, refreshData, writeAudit]
   );
@@ -2195,6 +2345,9 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
 
       await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
       return { ok: true, createdLoans };
     },
     [createNotification, currentUser, data.availabilities, data.drivers, data.equipment, data.loans, data.vehicles, refreshData, writeAudit]
@@ -2259,6 +2412,9 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         targetRecordId: loanId,
       });
       await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
       return { ok: true };
     },
     [createNotification, currentUser, data.availabilities, data.drivers, data.equipment, data.loans, data.vehicles, refreshData, writeAudit]
@@ -2270,8 +2426,10 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (!target || !canCancelOwnLoan(currentUser, target)) return;
       await upsertEntity('loans', { ...target, status: 'DIBATALKAN' });
       await writeAudit('BATAL_PEMINJAMAN', 'Loans', loanId, `Pemohon membatalkan permohonan ke ${target.tujuanDaerah}`);
-      pushToast({ title: 'Permohonan Dibatalkan', message: 'Status peminjaman diubah menjadi Dibatalkan.', variant: 'info' });
       await refreshData();
+      if (!lastMutationErrorRef.current) {
+        pushToast({ title: 'Permohonan Dibatalkan', message: 'Status peminjaman diubah menjadi Dibatalkan.', variant: 'info' });
+      }
     },
     [currentUser, data.loans, pushToast, refreshData, writeAudit]
   );
@@ -2301,9 +2459,11 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       }
       await writeAudit('MULAI_PERJALANAN', 'Handovers', handover.id, `Odometer awal ${odometerAwal} km (${kondisiAwal})`);
-      pushToast({ title: 'Perjalanan Dimulai', message: 'Odometer awal dan kondisi kendaraan tercatat.', variant: 'success' });
       const latestSnap = await refreshData();
-      void syncFleetComplianceNotifications(latestSnap, currentUser, true);
+      if (!lastMutationErrorRef.current) {
+        pushToast({ title: 'Perjalanan Dimulai', message: 'Odometer awal dan kondisi kendaraan tercatat.', variant: 'success' });
+        void syncFleetComplianceNotifications(latestSnap, currentUser, true);
+      }
     },
     [currentUser, data.loans, data.vehicles, pushToast, refreshData, syncFleetComplianceNotifications, writeAudit]
   );
@@ -2346,9 +2506,11 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       }
       await writeAudit('SELESAI_PERJALANAN', 'Handovers', handover.id, `Odometer akhir ${odometerAkhir} km. Kendala: ${kendala || 'Tidak ada'}`);
-      pushToast({ title: 'Perjalanan Selesai', message: 'Dokumentasi pengembalian & odometer akhir tersimpan.', variant: 'success' });
       const latestSnap = await refreshData();
-      void syncFleetComplianceNotifications(latestSnap, currentUser, true);
+      if (!lastMutationErrorRef.current) {
+        pushToast({ title: 'Perjalanan Selesai', message: 'Dokumentasi pengembalian & odometer akhir tersimpan.', variant: 'success' });
+        void syncFleetComplianceNotifications(latestSnap, currentUser, true);
+      }
     },
     [currentUser, data.handovers, data.loans, data.settings, data.vehicles, pushToast, refreshData, syncFleetComplianceNotifications, writeAudit]
   );
@@ -2383,8 +2545,10 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         });
       }
       await writeAudit(`SERAH_TERIMA_${mode}`, 'Handovers', loanId, `Kondisi: ${kondisi}`);
-      pushToast({ title: 'Serah Terima Tercatat', message: `Status aset diperbarui (${mode}).`, variant: 'success' });
       await refreshData();
+      if (!lastMutationErrorRef.current) {
+        pushToast({ title: 'Serah Terima Tercatat', message: `Status aset diperbarui (${mode}).`, variant: 'success' });
+      }
     },
     [currentUser, data.handovers, data.loans, pushToast, refreshData, writeAudit]
   );
@@ -2444,9 +2608,11 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
 
       await writeAudit('CATAT_PEMELIHARAAN', 'Maintenance', item.id, `${item.asetTipe}: ${item.deskripsi}`);
-      pushToast({ title: 'Pemeliharaan Disimpan', message: 'Catatan & pembaruan status aset tersimpan.', variant: 'success' });
       const latestSnap = await refreshData();
-      void syncFleetComplianceNotifications(latestSnap, currentUser, true);
+      if (!lastMutationErrorRef.current) {
+        pushToast({ title: 'Pemeliharaan Disimpan', message: 'Catatan & pembaruan status aset tersimpan.', variant: 'success' });
+        void syncFleetComplianceNotifications(latestSnap, currentUser, true);
+      }
     },
     [currentUser, data.equipment, data.vehicles, pushToast, refreshData, syncFleetComplianceNotifications, writeAudit]
   );
@@ -2521,12 +2687,15 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         item.id,
         `${vehicle.nama} (${vehicle.nopol}) · ${item.jenisBbm} ${item.liter} L · Rp ${item.nominalBiaya.toLocaleString('id-ID')}`
       );
+      const latestSnap = await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
       pushToast({
         title: 'Pengisian BBM Tercatat',
         message: `${vehicle.nama} (${vehicle.nopol}) · ${item.liter} liter berhasil disimpan.`,
         variant: 'success',
       });
-      const latestSnap = await refreshData();
       void syncFleetComplianceNotifications(latestSnap, currentUser, true);
       return { ok: true };
     },
@@ -2545,8 +2714,10 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       await deleteEntity('fuelLogs', id);
       await writeAudit('HAPUS_BBM', 'FuelLogs', id, 'Menghapus catatan pengisian BBM kendaraan dinas');
-      pushToast({ title: 'Catatan BBM Dihapus', message: 'Data pengisian BBM telah dihapus.', variant: 'info' });
       await refreshData();
+      if (!lastMutationErrorRef.current) {
+        pushToast({ title: 'Catatan BBM Dihapus', message: 'Data pengisian BBM telah dihapus.', variant: 'info' });
+      }
     },
     [currentUser, pushToast, refreshData, writeAudit]
   );
@@ -2558,9 +2729,11 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const item: Vehicle = { ...vehicle, id: vehicle.id ?? uid('veh') };
       await upsertEntity('vehicles', item);
       await writeAudit(vehicle.id ? 'UBAH_KENDARAAN' : 'TAMBAH_KENDARAAN', 'Vehicles', item.id, `${item.nama} (${item.nopol})`);
-      pushToast({ title: 'Data Kendaraan Tersimpan', message: `${item.nama} (${item.nopol})`, variant: 'success' });
       const latestSnap = await refreshData();
-      void syncFleetComplianceNotifications(latestSnap, currentUser, true);
+      if (!lastMutationErrorRef.current) {
+        pushToast({ title: 'Data Kendaraan Tersimpan', message: `${item.nama} (${item.nopol})`, variant: 'success' });
+        void syncFleetComplianceNotifications(latestSnap, currentUser, true);
+      }
     },
     [currentUser, pushToast, refreshData, syncFleetComplianceNotifications, writeAudit]
   );
@@ -2581,8 +2754,10 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const item: Equipment = { ...eq, id: eq.id ?? uid('eq') };
       await upsertEntity('equipment', item);
       await writeAudit(eq.id ? 'UBAH_PERALATAN' : 'TAMBAH_PERALATAN', 'Equipment', item.id, `${item.nama} (${item.kode})`);
-      pushToast({ title: 'Peralatan Tersimpan', message: `${item.nama} (${item.kode})`, variant: 'success' });
       await refreshData();
+      if (!lastMutationErrorRef.current) {
+        pushToast({ title: 'Peralatan Tersimpan', message: `${item.nama} (${item.kode})`, variant: 'success' });
+      }
     },
     [currentUser, pushToast, refreshData, writeAudit]
   );
@@ -2603,8 +2778,10 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const item: Driver = { ...driver, id: driver.id ?? uid('drv') };
       await upsertEntity('drivers', item);
       await writeAudit(driver.id ? 'UBAH_DRIVER' : 'TAMBAH_DRIVER', 'Drivers', item.id, `${item.nama} (${item.noHp})`);
-      pushToast({ title: 'Data Pengemudi Tersimpan', message: `${item.nama} berhasil disimpan.`, variant: 'success' });
       await refreshData();
+      if (!lastMutationErrorRef.current) {
+        pushToast({ title: 'Data Pengemudi Tersimpan', message: `${item.nama} berhasil disimpan.`, variant: 'success' });
+      }
     },
     [currentUser, pushToast, refreshData, writeAudit]
   );
@@ -2642,8 +2819,10 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         `${updated.nama}: role=${updated.role}, kewenangan=${updated.kewenanganAset}, status=${updated.status}`,
         patch.alasan || ''
       );
-      pushToast({ title: 'Akun Pengguna Diperbarui', message: `${updated.nama} (${updated.status})`, variant: 'success' });
       await refreshData();
+      if (!lastMutationErrorRef.current) {
+        pushToast({ title: 'Akun Pengguna Diperbarui', message: `${updated.nama} (${updated.status})`, variant: 'success' });
+      }
     },
     [currentUser, data.users, pushToast, refreshData, writeAudit]
   );
@@ -2711,8 +2890,11 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       await upsertEntity('users', newUser);
       await writeAudit('TAMBAH_USER', 'Users', newUser.id, `Menambahkan akun ${newUser.nama} (@${newUser.username}) sebagai ${newUser.role}`);
-      pushToast({ title: 'Pengguna Baru Direkam', message: `${newUser.nama} berhasil ditambahkan.`, variant: 'success' });
       await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({ title: 'Pengguna Baru Direkam', message: `${newUser.nama} berhasil ditambahkan.`, variant: 'success' });
       return { ok: true };
     },
     [currentUser, data.settings, data.users, pushToast, refreshData, writeAudit]
@@ -2805,8 +2987,11 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       await upsertEntity('users', updated);
       await writeAudit('UBAH_USER', 'Users', updated.id, `Memperbarui data akun ${updated.nama} (@${updated.username}, role=${updated.role})`);
-      pushToast({ title: 'Data Pengguna Diperbarui', message: `${updated.nama} berhasil disimpan.`, variant: 'success' });
       await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({ title: 'Data Pengguna Diperbarui', message: `${updated.nama} berhasil disimpan.`, variant: 'success' });
       return { ok: true };
     },
     [currentUser, data.settings, data.users, pushToast, refreshData, writeAudit]
@@ -2832,10 +3017,12 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
 
       await deleteEntity('users', userId);
-      markDeletedUserId(userId);
       await writeAudit('HAPUS_USER', 'Users', userId, `Menghapus akun ${target.nama} (@${target.username})`);
-      pushToast({ title: 'Pengguna Dihapus', message: `Akun ${target.nama} berhasil dihapus.`, variant: 'info' });
       await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({ title: 'Pengguna Dihapus', message: `Akun ${target.nama} berhasil dihapus.`, variant: 'info' });
       return { ok: true };
     },
     [currentUser, data.users, pushToast, refreshData, writeAudit]
@@ -2847,8 +3034,10 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const item: Unit = { ...unit, id: unit.id ?? uid('unit') };
       await upsertEntity('units', item);
       await writeAudit(unit.id ? 'UBAH_UNIT' : 'TAMBAH_UNIT', 'Units', item.id, `${item.kode} - ${item.nama}`);
-      pushToast({ title: 'Unit Organisasi Tersimpan', message: item.nama, variant: 'success' });
       await refreshData();
+      if (!lastMutationErrorRef.current) {
+        pushToast({ title: 'Unit Organisasi Tersimpan', message: item.nama, variant: 'success' });
+      }
     },
     [currentUser, pushToast, refreshData, writeAudit]
   );
@@ -2864,8 +3053,11 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const target = data.units.find((u) => u.id === id);
       await deleteEntity('units', id);
       await writeAudit('HAPUS_UNIT', 'Units', id, target ? `${target.kode} - ${target.nama}` : id);
-      pushToast({ title: 'Unit Organisasi Dihapus', message: target?.nama || 'Unit dihapus.', variant: 'info' });
       await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({ title: 'Unit Organisasi Dihapus', message: target?.nama || 'Unit dihapus.', variant: 'info' });
       return { ok: true };
     },
     [currentUser, data.units, pushToast, refreshData, writeAudit]
@@ -2877,8 +3069,10 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const item: Category = { ...category, id: category.id ?? uid('cat') };
       await upsertEntity('categories', item);
       await writeAudit(category.id ? 'UBAH_KATEGORI' : 'TAMBAH_KATEGORI', 'Categories', item.id, item.nama);
-      pushToast({ title: 'Kategori Kegiatan Tersimpan', message: item.nama, variant: 'success' });
       await refreshData();
+      if (!lastMutationErrorRef.current) {
+        pushToast({ title: 'Kategori Kegiatan Tersimpan', message: item.nama, variant: 'success' });
+      }
     },
     [currentUser, pushToast, refreshData, writeAudit]
   );
@@ -2894,8 +3088,11 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const target = data.categories.find((c) => c.id === id);
       await deleteEntity('categories', id);
       await writeAudit('HAPUS_KATEGORI', 'Categories', id, target?.nama || id);
-      pushToast({ title: 'Kategori Dihapus', message: target?.nama || 'Kategori kegiatan dihapus.', variant: 'info' });
       await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({ title: 'Kategori Dihapus', message: target?.nama || 'Kategori kegiatan dihapus.', variant: 'info' });
       return { ok: true };
     },
     [currentUser, data.categories, pushToast, refreshData, writeAudit]
@@ -2907,9 +3104,11 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const next: AppSettings = { ...data.settings, ...patch, gasWebAppUrl: '' };
       await saveAppSettings(next);
       await enqueueSettingsSync(next);
-      await writeAudit('UBAH_PENGATURAN', 'Settings', 'app_settings', 'Konfigurasi sistem diperbarui & dijadwalkan sinkronisasi.');
-      pushToast({ title: 'Pengaturan Disimpan', message: 'Konfigurasi NAYAKA diperbarui dan disinkronkan ke semua perangkat.', variant: 'success' });
+      await writeAudit('UBAH_PENGATURAN', 'Settings', 'app_settings', 'Konfigurasi sistem diperbarui ke Google Sheets.');
       await refreshData();
+      if (!lastMutationErrorRef.current) {
+        pushToast({ title: 'Pengaturan Disimpan', message: 'Konfigurasi NAYAKA diperbarui langsung ke Google Sheets.', variant: 'success' });
+      }
     },
     [currentUser, data.settings, pushToast, refreshData, writeAudit]
   );
@@ -2935,22 +3134,22 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const res = await saveServerGasUrl(gasWebAppUrl, authTokenRef.current, adminCredentials);
       if (res.ok) {
         if (res.token) {
-          authTokenRef.current = res.token;
+          persistAuthToken(res.token);
           setServerAuthActive(true);
         } else if (!res.staticFallback) {
           setServerAuthActive(true);
         }
         await refreshGasStatus();
-        await syncNow(res.staticFallback ? 'both' : 'pull', { silent: true, forcePull: true });
+        await syncNow('pull', { silent: true, forcePull: true });
         pushToast({
           title: res.staticFallback ? 'Koneksi GAS Langsung Aktif' : 'URL GAS Tersimpan di Server',
-          message: res.message || 'Seluruh browser & HP PWA kini otomatis terhubung tanpa konfigurasi ulang.',
+          message: res.message || 'Seluruh browser & HP PWA kini otomatis terhubung ke Google Sheets.',
           variant: 'success',
         });
       }
       return res;
     },
-    [currentUser, gasStatus.backendAvailable, pushToast, refreshGasStatus, syncNow]
+    [currentUser, gasStatus.backendAvailable, persistAuthToken, pushToast, refreshGasStatus, syncNow]
   );
 
   const clearServerGasConfig = useCallback(async () => {
@@ -2959,7 +3158,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
     const res = await clearServerGasUrl(authTokenRef.current);
     if (res.authRequired) {
-      authTokenRef.current = null;
+      persistAuthToken(null);
       setServerAuthActive(false);
       openReauthModal(
         'Verifikasi password Administrator diperlukan untuk memutus koneksi GAS di server.',
@@ -2971,12 +3170,12 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       await refreshGasStatus();
       pushToast({
         title: 'Koneksi GAS Server Dihapus',
-        message: res.message || 'Aplikasi tetap sinkron melalui cache server bersama.',
+        message: res.message || 'Konfigurasi GAS dihapus dari server.',
         variant: 'info',
       });
     }
     return res;
-  }, [currentUser, openReauthModal, pushToast, refreshGasStatus]);
+  }, [currentUser, openReauthModal, persistAuthToken, pushToast, refreshGasStatus]);
 
   const testServerGasConfig = useCallback(async () => {
     if (!isAdmin(currentUser)) {
@@ -2984,7 +3183,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
     if (gasStatus.backendAvailable && !serverAuthActive && !authTokenRef.current) {
       openReauthModal(
-        'Verifikasi password Administrator diperlukan untuk menguji dan menarik data langsung dari Google Apps Script.',
+        'Verifikasi password Administrator diperlukan untuk menguji koneksi GAS dari panel ini.',
         'test-gas'
       );
       return {
@@ -2995,7 +3194,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
     const res = await testServerGasConnection(authTokenRef.current);
     if (res.authRequired) {
-      authTokenRef.current = null;
+      persistAuthToken(null);
       setServerAuthActive(false);
       openReauthModal(
         'Sesi login server kedaluwarsa atau belum aktif. Masukkan password Administrator untuk melanjutkan uji koneksi GAS.',
@@ -3018,7 +3217,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       });
     }
     return res;
-  }, [currentUser, gasStatus.backendAvailable, openReauthModal, pushToast, serverAuthActive, syncNow]);
+  }, [currentUser, gasStatus.backendAvailable, openReauthModal, persistAuthToken, pushToast, serverAuthActive, syncNow]);
 
   const completeServerReauth = useCallback(
     async (password: string) => {
@@ -3039,13 +3238,13 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setReauthReason('');
 
       if (pending === 'sync') {
-        void syncNow('both', { forcePull: true });
+        void syncNow('pull', { forcePull: true });
       } else if (pending === 'test-gas') {
         void testServerGasConfig();
       } else {
         pushToast({
           title: 'Sesi Server Aktif',
-          message: 'Verifikasi berhasil. Sinkronisasi ke server & Google Sheets kini aktif.',
+          message: 'Verifikasi berhasil. Silakan ulangi penyimpanan perubahan Anda ke Google Sheets.',
           variant: 'success',
         });
       }
@@ -3056,8 +3255,13 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const resetDemoData = useCallback(async () => {
     if (!isAdmin(currentUser)) return;
-    const fresh = await resetDatabaseToSeed();
+    if (gasStatus.configured || gasStatus.backendAvailable) {
+      await syncNow('pull', { forcePull: true });
+      return;
+    }
+    const fresh = await createInitialSeedDataset();
     lastPullAtRef.current = 0;
+    dataRef.current = fresh;
     setData(fresh);
     const admin = fresh.users.find((u) => u.role === 'ADMIN') ?? fresh.users[0] ?? null;
     setCurrentUser(admin);
@@ -3067,8 +3271,8 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     } catch {
       // ignore
     }
-    pushToast({ title: 'Database Direset', message: 'Seluruh data dikembalikan ke kondisi awal Kanwil DJPb Lampung.', variant: 'info' });
-  }, [currentUser, pushToast]);
+    pushToast({ title: 'Data Direset', message: 'Seluruh data dikembalikan ke kondisi awal demo.', variant: 'info' });
+  }, [currentUser, gasStatus.backendAvailable, gasStatus.configured, pushToast, syncNow]);
 
   const markNotificationRead = useCallback(
     async (id: string) => {

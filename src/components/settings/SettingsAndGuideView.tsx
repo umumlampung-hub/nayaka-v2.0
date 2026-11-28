@@ -61,7 +61,7 @@ export const SettingsAndGuideView: React.FC = () => {
     isAdmin(currentUser) ? 'CONFIG' : 'GUIDE'
   );
 
-  // Server GAS Vault state (URL tidak pernah disimpan di browser/IndexedDB)
+  // Server GAS Vault state (URL tersimpan terpusat di server/Env; tidak pernah dikirim ke browser)
   const [newGasUrl, setNewGasUrl] = useState('');
   const [showGasInput, setShowGasInput] = useState(false);
   const [editingServerGas, setEditingServerGas] = useState(false);
@@ -358,7 +358,7 @@ export const SettingsAndGuideView: React.FC = () => {
                       Sinkronisasi Terpusat Lintas Browser &amp; HP PWA
                     </h2>
                     <p className="mt-0.5 text-[11px] text-[#64748B] dark:text-slate-400">
-                      URL GAS disimpan aman di server — tidak pernah dikirim atau disimpan di browser pegawai. Cukup atur 1 kali untuk seluruh perangkat.
+                      Google Sheets menjadi sumber data tunggal (Single Source of Truth) tanpa penyimpanan lokal browser. Pegawai &amp; tamu otomatis mendapat data terbaru tanpa perlu verifikasi Admin.
                     </p>
                   </div>
                 </div>
@@ -402,8 +402,8 @@ export const SettingsAndGuideView: React.FC = () => {
                   <p className="text-[10px] uppercase tracking-wider text-[#64748B] dark:text-slate-400">Versi Sinkronisasi Live</p>
                   <p className="mt-0.5 font-mono text-[11px] font-semibold text-[#092653] dark:text-white">
                     {gasStatus.backendAvailable
-                      ? `v${gasStatus.version} · SSE Realtime Aktif`
-                      : 'Mode Statis (Sinkron Langsung GAS)'}
+                      ? `v${gasStatus.version} · Single Source of Truth GAS`
+                      : 'Mode Statis (Langsung ke GAS)'}
                   </p>
                 </div>
                 <div>
@@ -421,16 +421,16 @@ export const SettingsAndGuideView: React.FC = () => {
               {!gasStatus.backendAvailable && (
                 <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-[11px] leading-relaxed text-slate-700 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
                   <span className="font-semibold text-[#092653] dark:text-white">Info Host Statis:</span>{' '}
-                  Tautan preview statis ini tidak menjalankan server Node.js sehingga brankas server tidak tersedia di sini. Untuk sinkronisasi terpusat lintas browser &amp; HP PWA tanpa input ulang URL, gunakan URL aplikasi server/full-stack atau deploy Cloud Run. Anda tetap dapat menempelkan URL Web App GAS di bawah untuk menyinkronkan antrean lokal secara langsung.
+                  Tautan preview statis ini tidak menjalankan server Node.js/API sehingga brankas server tidak tersedia di sini. Untuk sinkronisasi terpusat lintas browser &amp; HP PWA tanpa input ulang URL, deploy dengan API backend (mis. Vercel dengan Environment Variable GAS_WEB_APP_URL). Pada preview statis ini, Anda tetap dapat menempelkan URL Web App GAS di bawah untuk membaca &amp; menulis langsung ke Google Sheets.
                 </div>
               )}
 
               {gasStatus.backendAvailable && !serverAuthActive && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
                   <div className="min-w-0 flex-1">
-                    <p className="font-semibold">Sesi server belum aktif pada tab ini</p>
+                    <p className="font-semibold">Verifikasi admin diperlukan untuk mengelola URL GAS</p>
                     <p className="mt-0.5 text-[11px] opacity-90">
-                      Verifikasi password akun Administrator satu kali agar uji koneksi GAS dan pengiriman perubahan berjalan lancar.
+                      Pegawai biasa tetap dapat menarik data terbaru &amp; menyimpan perubahan langsung ke Google Sheets. Verifikasi ini hanya untuk mengubah atau menguji konfigurasi URL GAS di server.
                     </p>
                   </div>
                   <button
@@ -649,18 +649,18 @@ export const SettingsAndGuideView: React.FC = () => {
                 className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-red-200 px-3.5 font-semibold text-red-600 hover:bg-red-50 dark:border-red-900 dark:text-red-400"
               >
                 <RotateCcw className="h-4 w-4" />
-                <span>Reset Data Awal</span>
+                <span>{gasStatus.configured || gasStatus.backendAvailable ? 'Muat Ulang dari GAS' : 'Reset Data Awal'}</span>
               </button>
 
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   disabled={isSyncing}
-                  onClick={() => syncNow('both', { forcePull: true })}
+                  onClick={() => syncNow('pull', { forcePull: true })}
                   className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#092653] px-4 font-semibold text-[#092653] dark:border-slate-600 dark:text-slate-200"
                 >
                   <RefreshCw className={`h-4 w-4 ${isSyncing ? 'animate-spin' : ''}`} />
-                  <span>Sinkronkan Semua Perangkat</span>
+                  <span>Sinkronkan Sekarang</span>
                 </button>
                 <button
                   type="submit"

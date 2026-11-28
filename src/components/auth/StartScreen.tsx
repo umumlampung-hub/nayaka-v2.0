@@ -41,7 +41,7 @@ export const SplashLoader: React.FC = () => (
           <div className="h-full w-2/3 animate-pulse rounded-full bg-[#D9AA43]" />
         </div>
       </div>
-      <p className="text-xs text-slate-400">Menyiapkan basis data lokal & sinkronisasi...</p>
+      <p className="text-xs text-slate-400">Menghubungkan ke server &amp; Google Sheets...</p>
     </div>
 
     <footer className="absolute bottom-[calc(1.5rem+env(safe-area-inset-bottom,0px))] left-0 right-0 text-center text-xs text-slate-300">
@@ -433,7 +433,21 @@ export const StartScreen: React.FC = () => {
                       <button
                         key={u.id}
                         type="button"
-                        onClick={() => quickSwitchUser(u.id)}
+                        disabled={busy}
+                        onClick={async () => {
+                          setAuthError('');
+                          setAuthSuccess('');
+                          setBusy(true);
+                          try {
+                            const res = await quickSwitchUser(u.id);
+                            if (!res.ok) {
+                              if (res.username) setUsername(res.username);
+                              setAuthError(res.error || 'Gagal beralih akun.');
+                            }
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
                         className="flex items-center justify-between rounded-xl border border-[#E5EAF1] bg-[#F8FAFC] px-3 py-2 text-left transition-colors hover:border-[#092653] hover:bg-white dark:border-slate-800 dark:bg-slate-800/60 dark:hover:border-[#D9AA43]"
                       >
                         <div className="min-w-0">

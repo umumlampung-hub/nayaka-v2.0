@@ -104,7 +104,7 @@ export const ServerReauthModal: React.FC = () => {
             </button>
           </div>
           <p className="mt-1 text-[11px] text-[#64748B] dark:text-slate-400">
-            Catatan: jika Anda baru saja beralih akun lewat akses cepat atau memuat ulang sesi lama, masukkan sandi akun aktif untuk mengaktifkan sinkronisasi server.
+            Catatan: masukkan password akun Anda sendiri untuk memperbarui token sesi agar perubahan tersimpan langsung ke Google Sheets.
           </p>
         </div>
 

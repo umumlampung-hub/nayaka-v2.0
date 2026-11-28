@@ -12,37 +12,30 @@ import {
   Handover,
   Loan,
   MaintenanceRecord,
-  SyncQueueItem,
   Unit,
   User,
   Vehicle,
 } from '../types/nayaka';
 import { normalizeDateStr, normalizeTimeStr } from '../utils/dateWib';
 import { normalizeImageUrl } from '../utils/imageUtils';
-import { createInitialSeedDataset, SeedDataset } from './seedData';
+import type { SeedDataset } from './seedData';
 
-const DB_NAME = 'NayakaDB_v2';
-const DB_VERSION = 4;
-const DELETED_SEED_USERS_KEY = 'nayaka_deleted_seed_user_ids';
+const LEGACY_IDB_NAME = 'NayakaDB_v2';
+const LEGACY_DELETED_SEED_KEY = 'nayaka_deleted_seed_user_ids';
+const STATIC_GAS_SESSION_KEY = 'nayaka_static_gas_url';
 
-function getDeletedSeedUserIds(): Set<string> {
+export function cleanupLegacyIndexedDb(): void {
   try {
-    const raw = localStorage.getItem(DELETED_SEED_USERS_KEY);
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? new Set(parsed.map((v) => String(v))) : new Set();
+    if (typeof window !== 'undefined' && 'indexedDB' in window && window.indexedDB?.deleteDatabase) {
+      window.indexedDB.deleteDatabase(LEGACY_IDB_NAME);
+    }
   } catch {
-    return new Set();
+    // abaikan jika browser memblokir akses indexedDB
   }
-}
-
-export function markDeletedUserId(userId: string): void {
   try {
-    const current = getDeletedSeedUserIds();
-    current.add(userId);
-    localStorage.setItem(DELETED_SEED_USERS_KEY, JSON.stringify(Array.from(current)));
+    localStorage.removeItem(LEGACY_DELETED_SEED_KEY);
   } catch {
-    // abaikan jika storage diblokir
+    // abaikan
   }
 }
 
@@ -62,28 +55,48 @@ export type StoreName =
   | 'availabilities'
   | 'notifications'
   | 'auditLogs'
-  | 'settings'
-  | 'syncQueue';
+  | 'settings';
 
-const STORES: StoreName[] = [
-  'users',
-  'units',
-  'categories',
-  'agendas',
-  'vehicles',
-  'equipment',
-  'drivers',
-  'loans',
-  'handovers',
-  'maintenance',
-  'fuelLogs',
-  'actionItems',
-  'availabilities',
-  'notifications',
-  'auditLogs',
-  'settings',
-  'syncQueue',
-];
+export type EntityStoreName = Exclude<StoreName, 'settings'>;
+
+export interface NayakaSnapshot extends SeedDataset {}
+
+export const STORE_TO_SHEET: Record<StoreName, string> = {
+  users: 'Users',
+  units: 'Units',
+  categories: 'Categories',
+  agendas: 'Agendas',
+  vehicles: 'Vehicles',
+  equipment: 'Equipment',
+  drivers: 'Drivers',
+  loans: 'Loans',
+  handovers: 'Handovers',
+  maintenance: 'Maintenance',
+  fuelLogs: 'FuelLogs',
+  actionItems: 'ActionItems',
+  availabilities: 'Availabilities',
+  notifications: 'Notifications',
+  auditLogs: 'AuditLog',
+  settings: 'Settings',
+};
+
+export const SHEET_TO_STORE: Record<string, EntityStoreName> = {
+  Users: 'users',
+  Units: 'units',
+  Categories: 'categories',
+  Agendas: 'agendas',
+  Vehicles: 'vehicles',
+  Equipment: 'equipment',
+  Drivers: 'drivers',
+  Loans: 'loans',
+  Handovers: 'handovers',
+  Maintenance: 'maintenance',
+  FuelLogs: 'fuelLogs',
+  ActionItems: 'actionItems',
+  Availabilities: 'availabilities',
+  Notifications: 'notifications',
+  AuditLog: 'auditLogs',
+};
 
 function asString(val: unknown, fallback = ''): string {
   if (val === null || val === undefined) return fallback;
@@ -409,10 +422,7 @@ function normalizeAuditLog(raw: Partial<AuditLogEntry> & Record<string, unknown>
   };
 }
 
-function normalizeRemoteRows(
-  store: Exclude<StoreName, 'settings' | 'syncQueue'>,
-  rows: unknown[]
-): unknown[] {
+function normalizeRemoteRows(store: EntityStoreName, rows: unknown[]): unknown[] {
   const objs = rows.filter((r): r is Record<string, unknown> => !!r && typeof r === 'object');
   switch (store) {
     case 'users':
@@ -448,346 +458,63 @@ function normalizeRemoteRows(
   }
 }
 
-function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      STORES.forEach((store) => {
-        if (!db.objectStoreNames.contains(store)) {
-          db.createObjectStore(store, { keyPath: store === 'settings' ? 'key' : 'id' });
-        }
-      });
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-async function getAllFromStore<T>(store: StoreName): Promise<T[]> {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(store, 'readonly');
-    const os = tx.objectStore(store);
-    const req = os.getAll();
-    req.onsuccess = () => resolve(req.result as T[]);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-async function putInStore<T>(store: StoreName, item: T): Promise<void> {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(store, 'readwrite');
-    tx.objectStore(store).put(item);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-async function putManyInStore<T>(store: StoreName, items: T[]): Promise<void> {
-  if (items.length === 0) return;
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(store, 'readwrite');
-    const os = tx.objectStore(store);
-    items.forEach((item) => os.put(item));
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-async function deleteFromStore(store: StoreName, id: string): Promise<void> {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(store, 'readwrite');
-    tx.objectStore(store).delete(id);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-async function clearStore(store: StoreName): Promise<void> {
-  const db = await openDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(store, 'readwrite');
-    tx.objectStore(store).clear();
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-export interface NayakaSnapshot extends SeedDataset {
-  syncQueue: SyncQueueItem[];
-}
-
-export const STORE_TO_SHEET: Record<Exclude<StoreName, 'syncQueue'>, string> = {
-  users: 'Users',
-  units: 'Units',
-  categories: 'Categories',
-  agendas: 'Agendas',
-  vehicles: 'Vehicles',
-  equipment: 'Equipment',
-  drivers: 'Drivers',
-  loans: 'Loans',
-  handovers: 'Handovers',
-  maintenance: 'Maintenance',
-  fuelLogs: 'FuelLogs',
-  actionItems: 'ActionItems',
-  availabilities: 'Availabilities',
-  notifications: 'Notifications',
-  auditLogs: 'AuditLog',
-  settings: 'Settings',
-};
-
-function findMissingSeedDemoUsers(currentUsers: User[], seedUsers: User[]): User[] {
-  const existingIds = new Set(currentUsers.map((u) => u.id));
-  const existingUsernames = new Set(currentUsers.map((u) => u.username.toLowerCase()));
-  const deletedIds = getDeletedSeedUserIds();
-  return seedUsers.filter(
-    (su) => !deletedIds.has(su.id) && !existingIds.has(su.id) && !existingUsernames.has(su.username.toLowerCase())
-  );
-}
-
-export async function initializeAndLoadDb(): Promise<NayakaSnapshot> {
-  const existingUsers = await getAllFromStore<User>('users');
-  if (existingUsers.length === 0) {
-    const seed = await createInitialSeedDataset();
-    await putManyInStore('users', seed.users);
-    await putManyInStore('units', seed.units);
-    await putManyInStore('categories', seed.categories);
-    await putManyInStore('agendas', seed.agendas);
-    await putManyInStore('vehicles', seed.vehicles);
-    await putManyInStore('equipment', seed.equipment);
-    await putManyInStore('drivers', seed.drivers);
-    await putManyInStore('loans', seed.loans);
-    await putManyInStore('handovers', seed.handovers);
-    await putManyInStore('maintenance', seed.maintenance);
-    await putManyInStore('fuelLogs', seed.fuelLogs);
-    await putManyInStore('actionItems', seed.actionItems);
-    await putManyInStore('availabilities', seed.availabilities);
-    await putManyInStore('notifications', seed.notifications);
-    await putManyInStore('auditLogs', seed.auditLogs);
-    await putInStore('settings', { key: 'app_settings', value: seed.settings });
-  } else {
-    const seed = await createInitialSeedDataset();
-    const missingDemoUsers = findMissingSeedDemoUsers(
-      existingUsers.map((u) => normalizeUser(u as User & Record<string, unknown>)),
-      seed.users
-    );
-    if (missingDemoUsers.length > 0) {
-      await putManyInStore('users', missingDemoUsers);
-    }
-    const existingAvail = await getAllFromStore<AvailabilityEntry>('availabilities');
-    if (existingAvail.length === 0 && seed.availabilities.length > 0) {
-      await putManyInStore('availabilities', seed.availabilities);
-    }
-  }
-
-  return loadAllSnapshot();
-}
-
-export async function loadAllSnapshot(): Promise<NayakaSnapshot> {
-  const [
-    rawUsers,
-    rawUnits,
-    rawCategories,
-    rawAgendas,
-    rawVehicles,
-    rawEquipment,
-    rawDrivers,
-    rawLoans,
-    rawHandovers,
-    rawMaintenance,
-    rawFuelLogs,
-    rawActionItems,
-    rawAvailabilities,
-    rawNotifications,
-    rawAuditLogs,
-    settingsRows,
-    syncQueue,
-  ] = await Promise.all([
-    getAllFromStore<User>('users'),
-    getAllFromStore<Unit>('units'),
-    getAllFromStore<Category>('categories'),
-    getAllFromStore<Agenda>('agendas'),
-    getAllFromStore<Vehicle>('vehicles'),
-    getAllFromStore<Equipment>('equipment'),
-    getAllFromStore<Driver>('drivers'),
-    getAllFromStore<Loan>('loans'),
-    getAllFromStore<Handover>('handovers'),
-    getAllFromStore<MaintenanceRecord>('maintenance'),
-    getAllFromStore<FuelLog>('fuelLogs'),
-    getAllFromStore<ActionItem>('actionItems'),
-    getAllFromStore<AvailabilityEntry>('availabilities'),
-    getAllFromStore<AppNotification>('notifications'),
-    getAllFromStore<AuditLogEntry>('auditLogs'),
-    getAllFromStore<{ key: string; value: AppSettings }>('settings'),
-    getAllFromStore<SyncQueueItem>('syncQueue'),
-  ]);
-
-  const users = rawUsers.map((u) => normalizeUser(u as User & Record<string, unknown>));
-  const units = rawUnits.map((u) => normalizeUnit(u as Unit & Record<string, unknown>));
-  const categories = rawCategories.map((c) => normalizeCategory(c as Category & Record<string, unknown>));
-  const agendas = rawAgendas.map((a) => normalizeAgenda(a as Agenda & Record<string, unknown>));
-  const vehicles = rawVehicles.map((v) => normalizeVehicle(v as Vehicle & Record<string, unknown>));
-  const equipment = rawEquipment.map((e) => normalizeEquipment(e as Equipment & Record<string, unknown>));
-  const drivers = rawDrivers.map((d) => normalizeDriver(d as Driver & Record<string, unknown>));
-  const loans = rawLoans.map((l) => normalizeLoan(l as Loan & Record<string, unknown>));
-  const handovers = rawHandovers.map((h) => normalizeHandover(h as Handover & Record<string, unknown>));
-  const maintenance = rawMaintenance.map((m) => normalizeMaintenance(m as MaintenanceRecord & Record<string, unknown>));
-  const fuelLogs = rawFuelLogs.map((f) => normalizeFuelLog(f as FuelLog & Record<string, unknown>));
-  const actionItems = rawActionItems.map((ai) => normalizeActionItem(ai as ActionItem & Record<string, unknown>));
-  const availabilities = rawAvailabilities.map((av) => normalizeAvailability(av as AvailabilityEntry & Record<string, unknown>));
-  const notifications = rawNotifications.map((n) => normalizeNotification(n as AppNotification & Record<string, unknown>));
-  const auditLogs = rawAuditLogs.map((al) => normalizeAuditLog(al as AuditLogEntry & Record<string, unknown>));
-
-  const defaultSettings: AppSettings = {
+export function createDefaultSettings(): AppSettings {
+  return {
     gasWebAppUrl: '',
     waAdminName: 'Dimas Pratama (Admin TURT)',
     waAdminPhone: '6281270001234',
-    meetingRooms: ['Ruang Rapat Utama Lt. 2', 'Ruang Rapat Lantai 1', 'Aula Krakatau', 'Ruang Rapat Bidang PPA', 'Virtual / Zoom Meeting'],
+    meetingRooms: [
+      'Ruang Rapat Utama Lt. 2',
+      'Ruang Rapat Lantai 1',
+      'Aula Krakatau',
+      'Ruang Rapat Bidang PPA',
+      'Virtual / Zoom Meeting',
+    ],
     kopSignatoryTitle: 'Kepala Bagian Umum',
     kopSignatoryName: 'Budi Santoso, S.E., M.Ak.',
     kopSignatoryNip: '19810412 200501 1 002',
   };
+}
 
-  const rawSettings = settingsRows.find((r) => r.key === 'app_settings')?.value;
-  const settings: AppSettings = {
-    ...defaultSettings,
-    ...(rawSettings || {}),
-    gasWebAppUrl: '', // URL GAS dikelola aman di server, tidak disimpan di browser
-  };
-
+export function createEmptySnapshot(): NayakaSnapshot {
   return {
-    users,
-    units,
-    categories,
-    agendas,
-    vehicles,
-    equipment,
-    drivers,
-    loans,
-    handovers,
-    maintenance,
-    fuelLogs: fuelLogs.sort((a, b) => `${b.tanggal}T${b.jam}`.localeCompare(`${a.tanggal}T${a.jam}`)),
-    actionItems: actionItems.sort((a, b) => a.tenggat.localeCompare(b.tenggat)),
-    availabilities: availabilities.sort((a, b) => b.tanggalMulai.localeCompare(a.tanggalMulai)),
-    notifications: notifications.sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-    auditLogs: auditLogs.sort((a, b) => b.timestamp.localeCompare(a.timestamp)),
-    settings,
-    syncQueue,
+    users: [],
+    units: [],
+    categories: [],
+    agendas: [],
+    vehicles: [],
+    equipment: [],
+    drivers: [],
+    loans: [],
+    handovers: [],
+    maintenance: [],
+    fuelLogs: [],
+    actionItems: [],
+    availabilities: [],
+    notifications: [],
+    auditLogs: [],
+    settings: createDefaultSettings(),
   };
 }
 
-export async function upsertEntity<T extends { id: string }>(
-  store: Exclude<StoreName, 'settings' | 'syncQueue'>,
-  record: T,
-  enqueueSync = true
-): Promise<void> {
-  await putInStore(store, record);
-  if (enqueueSync) {
-    const queueItem: SyncQueueItem = {
-      id: `sq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      type: 'upsert',
-      sheet: STORE_TO_SHEET[store],
-      record,
-      createdAt: new Date().toISOString(),
-    };
-    await putInStore('syncQueue', queueItem);
-  }
+function sortSnapshotCollections(snap: NayakaSnapshot): NayakaSnapshot {
+  return {
+    ...snap,
+    fuelLogs: [...snap.fuelLogs].sort((a, b) => `${b.tanggal}T${b.jam}`.localeCompare(`${a.tanggal}T${a.jam}`)),
+    actionItems: [...snap.actionItems].sort((a, b) => a.tenggat.localeCompare(b.tenggat)),
+    availabilities: [...snap.availabilities].sort((a, b) => b.tanggalMulai.localeCompare(a.tanggalMulai)),
+    notifications: [...snap.notifications].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    auditLogs: [...snap.auditLogs].sort((a, b) => b.timestamp.localeCompare(a.timestamp)),
+  };
 }
 
-export async function upsertManyEntities<T extends { id: string }>(
-  store: Exclude<StoreName, 'settings' | 'syncQueue'>,
-  records: T[],
-  enqueueSync = true
-): Promise<void> {
-  await putManyInStore(store, records);
-  if (enqueueSync && records.length > 0) {
-    const queueItems: SyncQueueItem[] = records.map((record, idx) => ({
-      id: `sq-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-      type: 'upsert',
-      sheet: STORE_TO_SHEET[store],
-      record,
-      createdAt: new Date().toISOString(),
-    }));
-    await putManyInStore('syncQueue', queueItems);
-  }
-}
-
-export async function deleteEntity(
-  store: Exclude<StoreName, 'settings' | 'syncQueue'>,
-  id: string,
-  enqueueSync = true
-): Promise<void> {
-  await deleteFromStore(store, id);
-  if (enqueueSync) {
-    const queueItem: SyncQueueItem = {
-      id: `sq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      type: 'delete',
-      sheet: STORE_TO_SHEET[store],
-      recordId: id,
-      createdAt: new Date().toISOString(),
-    };
-    await putInStore('syncQueue', queueItem);
-  }
-}
-
-export async function saveAppSettings(settings: AppSettings): Promise<void> {
-  const sanitized: AppSettings = { ...settings, gasWebAppUrl: '' };
-  await putInStore('settings', { key: 'app_settings', value: sanitized });
-}
-
-export async function loadStaticGasUrl(): Promise<string> {
-  try {
-    const rows = await getAllFromStore<{ key: string; value: unknown }>('settings');
-    const row = rows.find((r) => r.key === 'static_gas_url');
-    return typeof row?.value === 'string' ? row.value.trim() : '';
-  } catch {
-    return '';
-  }
-}
-
-export async function saveStaticGasUrl(url: string): Promise<void> {
-  await putInStore('settings', { key: 'static_gas_url', value: url.trim() });
-}
-
-export async function clearStaticGasUrl(): Promise<void> {
-  try {
-    await deleteFromStore('settings', 'static_gas_url');
-  } catch {
-    // abaikan jika belum ada
-  }
-}
-
-export async function enqueueSettingsSync(settings: AppSettings): Promise<void> {
-  const entries: Array<{ key: string; value: unknown }> = [
-    { key: 'waAdminName', value: settings.waAdminName },
-    { key: 'waAdminPhone', value: settings.waAdminPhone },
-    { key: 'meetingRooms', value: settings.meetingRooms },
-    { key: 'kopSignatoryTitle', value: settings.kopSignatoryTitle },
-    { key: 'kopSignatoryName', value: settings.kopSignatoryName },
-    { key: 'kopSignatoryNip', value: settings.kopSignatoryNip },
-  ];
-  const queueItems: SyncQueueItem[] = entries.map((record, idx) => ({
-    id: `sq-${Date.now()}-set-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-    type: 'upsert',
-    sheet: 'Settings',
-    record,
-    createdAt: new Date().toISOString(),
-  }));
-  await putManyInStore('syncQueue', queueItems);
-}
-
-export async function clearSyncQueueItems(ids: string[]): Promise<void> {
-  for (const id of ids) {
-    await deleteFromStore('syncQueue', id);
-  }
-}
-
-export async function replaceAllFromRemote(data: Partial<Record<string, unknown[]>>): Promise<void> {
-  const mapping: Array<[Exclude<StoreName, 'settings' | 'syncQueue'>, string]> = [
+export function normalizeRemoteSnapshot(
+  data: Partial<Record<string, unknown[]>>,
+  prevSettings?: AppSettings,
+  lastSyncedAt?: string | null
+): NayakaSnapshot {
+  const next = createEmptySnapshot();
+  const mapping: Array<[EntityStoreName, string]> = [
     ['users', 'Users'],
     ['units', 'Units'],
     ['categories', 'Categories'],
@@ -807,98 +534,144 @@ export async function replaceAllFromRemote(data: Partial<Record<string, unknown[
 
   for (const [store, sheet] of mapping) {
     const rows = data[sheet];
-    if (Array.isArray(rows) && rows.length > 0) {
-      const normalized = normalizeRemoteRows(store, rows);
-      if (normalized.length === 0) continue;
-
-      if (store === 'users') {
-        const remoteUsers = normalized as User[];
-        const seed = await createInitialSeedDataset();
-        const missingDemoUsers = findMissingSeedDemoUsers(remoteUsers, seed.users);
-        const existingLocalUsers = await getAllFromStore<User>('users');
-        const localById = new Map<string, User>();
-        existingLocalUsers.forEach((lu) => {
-          const norm = normalizeUser(lu as User & Record<string, unknown>);
-          localById.set(norm.id, norm);
-        });
-        const remoteIds = new Set(remoteUsers.map((u) => u.id));
-        const remoteUsernames = new Set(remoteUsers.map((u) => u.username.toLowerCase()));
-        const seedIds = new Set(seed.users.map((u) => u.id));
-        const preservedLocalDemoUsers = Array.from(localById.values()).filter(
-          (u) =>
-            seedIds.has(u.id) &&
-            !remoteIds.has(u.id) &&
-            !remoteUsernames.has(u.username.toLowerCase())
-        );
-
-        const mergedById = new Map<string, User>();
-        missingDemoUsers.forEach((u) => mergedById.set(u.id, u));
-        preservedLocalDemoUsers.forEach((u) => mergedById.set(u.id, u));
-        remoteUsers.forEach((u) => {
-          const existingLocal = localById.get(u.id);
-          mergedById.set(u.id, {
-            ...u,
-            passwordHash: u.passwordHash || existingLocal?.passwordHash || '',
-            salt: u.salt || existingLocal?.salt || '',
-          });
-        });
-
-        await clearStore('users');
-        await putManyInStore('users', Array.from(mergedById.values()));
-      } else {
-        await clearStore(store);
-        await putManyInStore(store, normalized);
-      }
+    if (Array.isArray(rows)) {
+      (next[store] as unknown[]) = normalizeRemoteRows(store, rows);
     }
   }
 
-  // Sinkronkan pengaturan non-rahasia (WhatsApp, Ruang Rapat, Penandatangan PDF)
+  const baseSettings: AppSettings = {
+    ...(prevSettings || createDefaultSettings()),
+    gasWebAppUrl: '',
+  };
   const remoteSettingsRows = data.Settings;
-  if (Array.isArray(remoteSettingsRows) && remoteSettingsRows.length > 0) {
-    const existingRows = await getAllFromStore<{ key: string; value: AppSettings }>('settings');
-    const currentSettings = existingRows.find((r) => r.key === 'app_settings')?.value ?? {
-      gasWebAppUrl: '',
-      waAdminName: 'Dimas Pratama (Admin TURT)',
-      waAdminPhone: '6281270001234',
-      meetingRooms: [
-        'Ruang Rapat Utama Lt. 2',
-        'Ruang Rapat Lantai 1',
-        'Aula Krakatau',
-        'Ruang Rapat Bidang PPA',
-        'Virtual / Zoom Meeting',
-      ],
-      kopSignatoryTitle: 'Kepala Bagian Umum',
-      kopSignatoryName: 'Budi Santoso, S.E., M.Ak.',
-      kopSignatoryNip: '19810412 200501 1 002',
-    };
-    const nextSettings: AppSettings = { ...currentSettings, gasWebAppUrl: '' };
+  if (Array.isArray(remoteSettingsRows)) {
     for (const row of remoteSettingsRows) {
       if (!row || typeof row !== 'object') continue;
       const obj = row as Record<string, unknown>;
       const k = asString(obj.key);
       const v = obj.value;
-      if (k === 'waAdminName' && typeof v === 'string' && v.trim()) nextSettings.waAdminName = v.trim();
-      if (k === 'waAdminPhone' && typeof v === 'string' && v.trim()) nextSettings.waAdminPhone = v.trim();
-      if (k === 'kopSignatoryTitle' && typeof v === 'string' && v.trim()) nextSettings.kopSignatoryTitle = v.trim();
-      if (k === 'kopSignatoryName' && typeof v === 'string' && v.trim()) nextSettings.kopSignatoryName = v.trim();
-      if (k === 'kopSignatoryNip' && typeof v === 'string' && v.trim()) nextSettings.kopSignatoryNip = v.trim();
+      if (k === 'waAdminName' && typeof v === 'string' && v.trim()) baseSettings.waAdminName = v.trim();
+      if (k === 'waAdminPhone' && typeof v === 'string' && v.trim()) baseSettings.waAdminPhone = v.trim();
+      if (k === 'kopSignatoryTitle' && typeof v === 'string' && v.trim()) baseSettings.kopSignatoryTitle = v.trim();
+      if (k === 'kopSignatoryName' && typeof v === 'string' && v.trim()) baseSettings.kopSignatoryName = v.trim();
+      if (k === 'kopSignatoryNip' && typeof v === 'string' && v.trim()) baseSettings.kopSignatoryNip = v.trim();
       if (k === 'meetingRooms') {
         const rooms = asStringArray(v);
-        if (rooms.length > 0) nextSettings.meetingRooms = rooms;
+        if (rooms.length > 0) baseSettings.meetingRooms = rooms;
       }
     }
-    await saveAppSettings(nextSettings);
+  }
+  if (lastSyncedAt) {
+    baseSettings.lastSyncedAt = lastSyncedAt;
+  }
+  next.settings = baseSettings;
+
+  return sortSnapshotCollections(next);
+}
+
+export interface SnapshotOperation {
+  type: 'upsert' | 'delete';
+  sheet: string;
+  record?: Record<string, unknown>;
+  id?: string;
+}
+
+export function applyOperationsToSnapshot(
+  snapshot: NayakaSnapshot,
+  operations: SnapshotOperation[]
+): NayakaSnapshot {
+  const next: NayakaSnapshot = {
+    ...snapshot,
+    users: [...snapshot.users],
+    units: [...snapshot.units],
+    categories: [...snapshot.categories],
+    agendas: [...snapshot.agendas],
+    vehicles: [...snapshot.vehicles],
+    equipment: [...snapshot.equipment],
+    drivers: [...snapshot.drivers],
+    loans: [...snapshot.loans],
+    handovers: [...snapshot.handovers],
+    maintenance: [...snapshot.maintenance],
+    fuelLogs: [...snapshot.fuelLogs],
+    actionItems: [...snapshot.actionItems],
+    availabilities: [...snapshot.availabilities],
+    notifications: [...snapshot.notifications],
+    auditLogs: [...snapshot.auditLogs],
+    settings: { ...snapshot.settings, gasWebAppUrl: '' },
+  };
+
+  for (const op of operations) {
+    if (op.sheet === 'Settings' && op.type === 'upsert' && op.record) {
+      const k = asString(op.record.key);
+      const v = op.record.value;
+      if (k === 'waAdminName' && typeof v === 'string') next.settings.waAdminName = v;
+      if (k === 'waAdminPhone' && typeof v === 'string') next.settings.waAdminPhone = v;
+      if (k === 'kopSignatoryTitle' && typeof v === 'string') next.settings.kopSignatoryTitle = v;
+      if (k === 'kopSignatoryName' && typeof v === 'string') next.settings.kopSignatoryName = v;
+      if (k === 'kopSignatoryNip' && typeof v === 'string') next.settings.kopSignatoryNip = v;
+      if (k === 'meetingRooms') next.settings.meetingRooms = asStringArray(v);
+      continue;
+    }
+
+    const store = SHEET_TO_STORE[op.sheet];
+    if (!store) continue;
+
+    if (op.type === 'upsert' && op.record) {
+      const normalizedList = normalizeRemoteRows(store, [op.record]);
+      const item = normalizedList[0] as { id: string } | undefined;
+      if (!item) continue;
+      const arr = next[store] as Array<{ id: string }>;
+      const idx = arr.findIndex((r) => r.id === item.id);
+      if (idx >= 0) {
+        arr[idx] = item;
+      } else {
+        arr.push(item);
+      }
+    } else if (op.type === 'delete' && op.id) {
+      const arr = next[store] as Array<{ id: string }>;
+      (next[store] as Array<{ id: string }>) = arr.filter((r) => r.id !== op.id);
+    }
+  }
+
+  return sortSnapshotCollections(next);
+}
+
+export function buildSettingsOperations(settings: AppSettings): SnapshotOperation[] {
+  const entries: Array<{ key: string; value: unknown }> = [
+    { key: 'waAdminName', value: settings.waAdminName },
+    { key: 'waAdminPhone', value: settings.waAdminPhone },
+    { key: 'meetingRooms', value: settings.meetingRooms },
+    { key: 'kopSignatoryTitle', value: settings.kopSignatoryTitle },
+    { key: 'kopSignatoryName', value: settings.kopSignatoryName },
+    { key: 'kopSignatoryNip', value: settings.kopSignatoryNip },
+  ];
+  return entries.map((record) => ({
+    type: 'upsert',
+    sheet: 'Settings',
+    record,
+  }));
+}
+
+export function loadStaticGasUrl(): string {
+  try {
+    return (sessionStorage.getItem(STATIC_GAS_SESSION_KEY) || '').trim();
+  } catch {
+    return '';
   }
 }
 
-export async function resetDatabaseToSeed(): Promise<NayakaSnapshot> {
+export function saveStaticGasUrl(url: string): void {
   try {
-    localStorage.removeItem(DELETED_SEED_USERS_KEY);
+    sessionStorage.setItem(STATIC_GAS_SESSION_KEY, url.trim());
   } catch {
-    // abaikan jika storage diblokir
+    // abaikan
   }
-  for (const store of STORES) {
-    await clearStore(store);
+}
+
+export function clearStaticGasUrl(): void {
+  try {
+    sessionStorage.removeItem(STATIC_GAS_SESSION_KEY);
+  } catch {
+    // abaikan
   }
-  return initializeAndLoadDb();
 }
