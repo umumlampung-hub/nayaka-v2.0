@@ -83,7 +83,9 @@ export const DashboardView: React.FC = () => {
   const scopedAgendas = useMemo(
     () =>
       isUnitLeader
-        ? data.agendas.filter((a) => isAgendaInUnitScope(currentUser, a))
+        ? data.agendas.filter(
+            (a) => isAgendaInUnitScope(currentUser, a) || a.delegatedToUserId === currentUser?.id
+          )
         : data.agendas,
     [currentUser, data.agendas, isUnitLeader]
   );
@@ -905,6 +907,7 @@ export const DashboardView: React.FC = () => {
       {/* Modal Detail Agenda */}
       <AgendaDetailModal
         agenda={selectedAgenda}
+        fromDashboard
         onClose={() => setSelectedAgenda(null)}
         onEdit={(ag) => {
           setSelectedAgenda(null);

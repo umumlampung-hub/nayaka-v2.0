@@ -1977,21 +1977,30 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         payload.delegationNote
       );
       if (cleanName && payload.delegatedToUserId) {
+        const delegatorLabel =
+          currentUser?.role === 'KEPALA_KANWIL'
+            ? 'Kepala Kantor Wilayah'
+            : currentUser?.role === 'SEKRETARIS_KANWIL'
+            ? 'Sekretaris Kepala Kantor Wilayah'
+            : currentUser?.nama || 'Pimpinan';
+        const noteSuffix = payload.delegationNote.trim()
+          ? ` Catatan: ${payload.delegationNote.trim()}`
+          : '';
         await createNotification({
           targetUserId: payload.delegatedToUserId,
-          judul: 'Penugasan Mewakili Pimpinan',
-          pesan: `Anda ditunjuk mewakili pimpinan pada "${target.judul}" (${target.tanggal} ${target.waktuMulai} WIB).`,
+          judul: 'Delegasi Agenda Pimpinan',
+          pesan: `${delegatorLabel} mendelegasikan agenda "${target.judul}" (${target.tanggal}, ${target.waktuMulai}–${target.waktuSelesai} WIB, lokasi: ${target.lokasi}) kepada Anda.${noteSuffix}`,
           tipe: 'AGENDA',
-          targetTab: 'kalender',
+          targetTab: 'dashboard',
           targetRecordId: agendaId,
         });
       }
       await refreshData();
       if (!lastMutationErrorRef.current) {
         pushToast({
-          title: cleanName ? 'Perwakilan Ditugaskan' : 'Delegasi Dibatalkan',
+          title: cleanName ? 'Agenda Berhasil Didelegasikan' : 'Delegasi Dibatalkan',
           message: cleanName
-            ? `Agenda "${target.judul}" diwakilkan kepada ${cleanName}.`
+            ? `Agenda "${target.judul}" didelegasikan kepada ${cleanName}${payload.delegatedToUserId ? ' dan notifikasi dalam aplikasi telah dikirim.' : '.'}`
             : 'Penugasan perwakilan dihapus.',
           variant: 'success',
         });

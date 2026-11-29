@@ -951,7 +951,7 @@ export const SettingsAndGuideView: React.FC = () => {
               <p className="font-semibold text-[#092653] dark:text-[#D9AA43]">A. Memasang di HP Android (Chrome)</p>
               <ol className="list-inside list-decimal space-y-1">
                 <li>Buka tautan aplikasi NAYAKA menggunakan Google Chrome di HP Android.</li>
-                <li>Ketuk tombol <strong>Pasang Aplikasi</strong> di bar atas aplikasi, atau ketuk menu titik tiga (⋮) Chrome → <strong>Tambahkan ke layar utama / Instal aplikasi</strong>.</li>
+                <li>Ketuk menu titik tiga (⋮) Chrome di pojok kanan atas, lalu pilih <strong>Tambahkan ke layar utama / Instal aplikasi</strong>.</li>
                 <li>Ikon resmi NAYAKA akan muncul di layar utama HP dan berjalan layar penuh tanpa bilah browser.</li>
               </ol>
 

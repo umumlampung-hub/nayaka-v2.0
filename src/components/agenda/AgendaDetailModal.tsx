@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Calendar,
@@ -30,10 +30,12 @@ import { addDaysWib, formatTanggalId, todayWib } from '../../utils/dateWib';
 import {
   canApproveLeaderProposal,
   canDelegateAgenda,
+  canDelegateKakanwilTodayOnDashboard,
   canEditMinutesOrActionItem,
   canModifyAgenda,
   canQuickFlagAgenda,
   canUpdateActionItemStatus,
+  isAgendaLedByKakanwil,
 } from '../../utils/rbac';
 import { ModalShell } from '../common/ModalShell';
 import { AgendaStatusLabel, LoanStatusLabel, PriorityLabel, ProposalStatusLabel } from '../common/StatusBadge';
@@ -42,9 +44,15 @@ interface AgendaDetailModalProps {
   agenda: Agenda | null;
   onClose: () => void;
   onEdit: (agenda: Agenda) => void;
+  fromDashboard?: boolean;
 }
 
-export const AgendaDetailModal: React.FC<AgendaDetailModalProps> = ({ agenda, onClose, onEdit }) => {
+export const AgendaDetailModal: React.FC<AgendaDetailModalProps> = ({
+  agenda,
+  onClose,
+  onEdit,
+  fromDashboard = false,
+}) => {
   const {
     currentUser,
     data,
@@ -66,6 +74,7 @@ export const AgendaDetailModal: React.FC<AgendaDetailModalProps> = ({ agenda, on
   const [deleteReason, setDeleteReason] = useState('');
 
   // Delegasi state
+  const delegateSectionRef = useRef<HTMLDivElement>(null);
   const [showDelegateForm, setShowDelegateForm] = useState(false);
   const [delegateUserId, setDelegateUserId] = useState('');
   const [delegateCustomName, setDelegateCustomName] = useState('');
@@ -98,6 +107,9 @@ export const AgendaDetailModal: React.FC<AgendaDetailModalProps> = ({ agenda, on
   if (!liveAgenda) return null;
 
   const activeUsers = data.users.filter((u) => u.status === 'AKTIF' && u.role !== 'TAMU');
+  const kepalaBagianUsers = activeUsers.filter((u) => u.role === 'KEPALA_BAGIAN');
+  const otherActiveUsers = activeUsers.filter((u) => u.role !== 'KEPALA_BAGIAN');
+  const today = todayWib();
   const category = data.categories.find((c) => c.id === liveAgenda.kategoriId);
   const proposingUnit = data.units.find((u) => u.id === liveAgenda.unitId);
   const involvedLeaders = liveAgenda.pimpinanIds
@@ -118,11 +130,22 @@ export const AgendaDetailModal: React.FC<AgendaDetailModalProps> = ({ agenda, on
   const readiness = evaluateAgendaReadiness(liveAgenda, data.loans);
   const agendaActionItems = data.actionItems.filter((i) => i.agendaId === liveAgenda.id);
 
+  const isKakanwilTodayDashboardModal = Boolean(
+    fromDashboard && liveAgenda.tanggal === today && isAgendaLedByKakanwil(liveAgenda)
+  );
+  const allowDashboardKakanwilDelegate = canDelegateKakanwilTodayOnDashboard(
+    currentUser,
+    liveAgenda,
+    today
+  );
+
   const allowQuickFlag = canQuickFlagAgenda(currentUser, liveAgenda);
   const allowModify = canModifyAgenda(currentUser, liveAgenda);
   const allowProposalDecision =
     canApproveLeaderProposal(currentUser, liveAgenda) && liveAgenda.statusUsulanPimpinan === 'USULAN';
-  const allowDelegate = canDelegateAgenda(currentUser, liveAgenda);
+  const allowDelegate = isKakanwilTodayDashboardModal
+    ? allowDashboardKakanwilDelegate
+    : canDelegateAgenda(currentUser, liveAgenda);
   const allowMinutesEdit = canEditMinutesOrActionItem(currentUser, liveAgenda);
 
   const handleDuplicate = async () => {
@@ -143,6 +166,22 @@ export const AgendaDetailModal: React.FC<AgendaDetailModalProps> = ({ agenda, on
     setConfirmDelete(false);
     setDeleteReason('');
     onClose();
+  };
+
+  const handleOpenDashboardDelegation = () => {
+    if (!delegateUserId && kepalaBagianUsers.length > 0) {
+      const preferredKabag =
+        kepalaBagianUsers.find((u) => u.unitId === liveAgenda.unitId) ||
+        kepalaBagianUsers.find((u) => liveAgenda.pimpinanIds.includes(u.unitId)) ||
+        kepalaBagianUsers[0];
+      if (preferredKabag) {
+        setDelegateUserId(preferredKabag.id);
+      }
+    }
+    setShowDelegateForm(true);
+    window.setTimeout(() => {
+      delegateSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 60);
   };
 
   const handleSaveDelegation = async (e: React.FormEvent) => {
@@ -227,6 +266,16 @@ export const AgendaDetailModal: React.FC<AgendaDetailModalProps> = ({ agenda, on
           </div>
 
           <div className="flex items-center gap-2">
+            {isKakanwilTodayDashboardModal && allowDashboardKakanwilDelegate && (
+              <button
+                type="button"
+                onClick={handleOpenDashboardDelegation}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#D9AA43] px-3.5 text-xs font-bold text-[#092653] transition-colors hover:bg-[#e4b855]"
+              >
+                <Users className="h-3.5 w-3.5" />
+                <span>Delegasikan</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -328,7 +377,7 @@ export const AgendaDetailModal: React.FC<AgendaDetailModalProps> = ({ agenda, on
 
         {/* Pendelegasian Kehadiran (Mewakili Pimpinan) */}
         {(liveAgenda.delegatedToName || allowDelegate) && (
-          <div className="rounded-xl border border-[#E5EAF1] p-3.5 dark:border-slate-800">
+          <div ref={delegateSectionRef} className="rounded-xl border border-[#E5EAF1] p-3.5 dark:border-slate-800">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="flex items-center gap-2 text-xs font-semibold text-[#092653] dark:text-white">
                 <Users className="h-4 w-4 text-[#D9AA43]" />
@@ -337,11 +386,25 @@ export const AgendaDetailModal: React.FC<AgendaDetailModalProps> = ({ agenda, on
               {allowDelegate && (
                 <button
                   type="button"
-                  onClick={() => setShowDelegateForm((v) => !v)}
-                  className="text-xs font-semibold text-[#183D6B] hover:underline dark:text-[#D9AA43]"
+                  onClick={() => {
+                    if (showDelegateForm) {
+                      setShowDelegateForm(false);
+                    } else if (isKakanwilTodayDashboardModal) {
+                      handleOpenDashboardDelegation();
+                    } else {
+                      setShowDelegateForm(true);
+                    }
+                  }}
+                  className={
+                    isKakanwilTodayDashboardModal && !showDelegateForm
+                      ? 'inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#D9AA43] px-3 text-xs font-bold text-[#092653] transition-colors hover:bg-[#e4b855]'
+                      : 'text-xs font-semibold text-[#183D6B] hover:underline dark:text-[#D9AA43]'
+                  }
                 >
                   {showDelegateForm
                     ? 'Tutup'
+                    : isKakanwilTodayDashboardModal
+                    ? 'Delegasikan'
                     : liveAgenda.delegatedToName
                     ? 'Ubah Perwakilan'
                     : 'Tunjuk Perwakilan'}
@@ -361,20 +424,46 @@ export const AgendaDetailModal: React.FC<AgendaDetailModalProps> = ({ agenda, on
             )}
 
             {allowDelegate && showDelegateForm && (
-              <form onSubmit={handleSaveDelegation} className="mt-3 space-y-2 border-t border-[#E5EAF1] pt-3 text-xs dark:border-slate-800">
+              <form onSubmit={handleSaveDelegation} className="mt-3 space-y-2.5 border-t border-[#E5EAF1] pt-3 text-xs dark:border-slate-800">
+                {isKakanwilTodayDashboardModal && (
+                  <label className="block text-[11px] font-semibold text-[#092653] dark:text-[#D9AA43]">
+                    Pilih Kepala Bagian / Bidang Penerima Delegasi *
+                  </label>
+                )}
                 <select
                   value={delegateUserId}
                   onChange={(e) => setDelegateUserId(e.target.value)}
+                  required={isKakanwilTodayDashboardModal && kepalaBagianUsers.length > 0}
                   className="h-9 w-full rounded-lg border border-[#E5EAF1] bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-800"
                 >
-                  <option value="">-- Ketik nama perwakilan manual --</option>
-                  {activeUsers.map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {u.nama} · {u.jabatan}
-                    </option>
-                  ))}
+                  {!isKakanwilTodayDashboardModal || kepalaBagianUsers.length === 0 ? (
+                    <option value="">-- Ketik nama perwakilan manual --</option>
+                  ) : (
+                    <option value="">-- Pilih Kepala Bagian / Bidang --</option>
+                  )}
+                  {kepalaBagianUsers.length > 0 && (
+                    <optgroup label="Kepala Bagian / Bidang (Notifikasi In-App Otomatis)">
+                      {kepalaBagianUsers.map((u) => {
+                        const unitKode = data.units.find((un) => un.id === u.unitId)?.kode;
+                        return (
+                          <option key={u.id} value={u.id}>
+                            {u.nama} · {u.jabatan}{unitKode ? ` (${unitKode})` : ''}
+                          </option>
+                        );
+                      })}
+                    </optgroup>
+                  )}
+                  {!isKakanwilTodayDashboardModal && otherActiveUsers.length > 0 && (
+                    <optgroup label="Pejabat / Pegawai Lainnya">
+                      {otherActiveUsers.map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.nama} · {u.jabatan}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
                 </select>
-                {!delegateUserId && (
+                {!delegateUserId && (!isKakanwilTodayDashboardModal || kepalaBagianUsers.length === 0) && (
                   <input
                     type="text"
                     required
@@ -412,9 +501,9 @@ export const AgendaDetailModal: React.FC<AgendaDetailModalProps> = ({ agenda, on
                   )}
                   <button
                     type="submit"
-                    className="h-8 rounded-lg bg-[#092653] px-3 text-xs font-semibold text-white hover:bg-[#183D6B]"
+                    className="h-8 rounded-lg bg-[#092653] px-3.5 text-xs font-semibold text-white hover:bg-[#183D6B]"
                   >
-                    Simpan Delegasi
+                    {isKakanwilTodayDashboardModal ? 'Kirim Delegasi & Notifikasi' : 'Simpan Delegasi'}
                   </button>
                 </div>
               </form>

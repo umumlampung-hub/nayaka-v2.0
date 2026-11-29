@@ -296,57 +296,26 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
           </nav>
         </div>
 
-        {/* User Profile & Logout */}
-        <div className="relative border-t border-white/10 p-3">
-          <div className={`flex ${collapsed ? 'flex-col items-center gap-2' : 'items-center justify-between gap-2'}`}>
-            {guest ? (
-              <div className={`flex min-w-0 items-center ${collapsed ? 'justify-center p-1' : 'p-1.5'}`}>
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#183D6B] font-display text-xs font-bold text-[#D9AA43]">
-                  SK
-                </div>
-                {!collapsed && (
-                  <div className="ml-2.5 min-w-0">
-                    <p className="truncate text-xs font-semibold text-white">Sekelik</p>
-                    <p className="truncate text-[11px] text-slate-300">Mode Hanya-Baca</p>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <>
-                <div
-                  title={currentUser?.nama}
-                  className={`flex min-w-0 items-center ${collapsed ? 'justify-center p-1.5' : 'p-1.5'}`}
-                >
-                  <UserAvatar
-                    src={currentUser?.fotoUrl}
-                    name={currentUser?.nama || 'Pengguna'}
-                    className="h-9 w-9 shrink-0 rounded-full object-cover ring-1 ring-[#D9AA43]"
-                    fallbackClassName="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#183D6B] font-display text-xs font-bold text-[#D9AA43]"
-                  />
-                  {!collapsed && (
-                    <div className="ml-2.5 min-w-0 max-w-[125px]">
-                      <p className="truncate text-xs font-semibold text-white">{currentUser?.nama}</p>
-                      <p className="truncate text-[11px] text-slate-300">
-                        {currentUser ? ROLE_LABELS[currentUser.role] : ''}
-                      </p>
-                    </div>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={logout}
-                  title="Keluar akun"
-                  aria-label="Keluar akun"
-                  className={`flex h-9 shrink-0 items-center justify-center rounded-xl text-xs font-medium text-slate-200 transition-colors hover:bg-white/10 hover:text-white ${
-                    collapsed ? 'w-9 px-0' : 'gap-1.5 px-2.5'
-                  }`}
-                >
-                  <LogOut className="h-4 w-4 shrink-0" />
-                </button>
-              </>
-            )}
-          </div>
+        {/* Identitas & Hak Cipta Aplikasi */}
+        <div
+          title="Kantor Wilayah DJPb Prov. Lampung — Copyright@2027-Nayaka v2.0"
+          className={`border-t border-white/10 ${collapsed ? 'px-2 py-3.5 text-center' : 'px-4 py-4 text-center'}`}
+        >
+          {collapsed ? (
+            <div className="space-y-0.5">
+              <p className="text-[10px] font-semibold leading-tight text-white/90">DJPb</p>
+              <p className="font-mono text-[9px] leading-tight text-[#D9AA43]">v2.0</p>
+            </div>
+          ) : (
+            <div className="space-y-1">
+              <p className="text-[11px] font-semibold leading-snug tracking-tight text-white/95">
+                Kantor Wilayah DJPb Prov. Lampung
+              </p>
+              <p className="text-[10px] font-normal leading-snug text-slate-300/85">
+                Copyright@2027-Nayaka v2.0
+              </p>
+            </div>
+          )}
         </div>
       </aside>
 
@@ -398,21 +367,17 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
               </span>
             )}
 
-            <button
-              type="button"
-              onClick={() => syncNow('pull', { forcePull: true })}
-              disabled={isSyncing}
-              title="Muat ulang data terbaru langsung dari Google Sheets"
-              className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#E5EAF1] bg-white px-2.5 text-xs font-medium text-[#092653] hover:bg-[#F3F5F9] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-            >
-              <RefreshCw className={`h-4 w-4 ${isSyncing ? 'animate-spin text-[#D9AA43]' : 'text-[#183D6B] dark:text-[#D9AA43]'}`} />
-              <span className="hidden lg:inline">Sinkronkan</span>
-            </button>
-
             {isAdmin(currentUser) && (
-              <div className="hidden sm:block">
-                <PWAInstallButton compact />
-              </div>
+              <button
+                type="button"
+                onClick={() => syncNow('pull', { forcePull: true })}
+                disabled={isSyncing}
+                title="Muat ulang data terbaru langsung dari Google Sheets"
+                className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#E5EAF1] bg-white px-2.5 text-xs font-medium text-[#092653] hover:bg-[#F3F5F9] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                <RefreshCw className={`h-4 w-4 ${isSyncing ? 'animate-spin text-[#D9AA43]' : 'text-[#183D6B] dark:text-[#D9AA43]'}`} />
+                <span className="hidden lg:inline">Sinkronkan</span>
+              </button>
             )}
 
             <button

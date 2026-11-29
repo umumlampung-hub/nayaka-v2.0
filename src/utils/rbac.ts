@@ -105,6 +105,23 @@ export function canDelegateAgenda(user: User | null, agenda?: Agenda): boolean {
   return false;
 }
 
+export function isAgendaLedByKakanwil(agenda?: Agenda | null): boolean {
+  if (!agenda) return false;
+  const leaders = Array.isArray(agenda.pimpinanIds) ? agenda.pimpinanIds : [];
+  return leaders.includes('unit-kanwil') || agenda.unitId === 'unit-kanwil';
+}
+
+export function canDelegateKakanwilTodayOnDashboard(
+  user: User | null,
+  agenda: Agenda | null | undefined,
+  today: string
+): boolean {
+  if (!user || !agenda) return false;
+  if (user.role !== 'KEPALA_KANWIL' && user.role !== 'SEKRETARIS_KANWIL') return false;
+  if (agenda.tanggal !== today) return false;
+  return isAgendaLedByKakanwil(agenda);
+}
+
 export function canEditMinutesOrActionItem(user: User | null, agenda?: Agenda): boolean {
   if (!user || ['TAMU', 'PENGEMUDI', 'PENGELOLA_KEUANGAN', 'PENGELOLA_DINAS_LUAR'].includes(user.role)) {
     return false;
