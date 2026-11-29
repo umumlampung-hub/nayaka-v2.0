@@ -25,6 +25,7 @@ import { formatTanggalId, nowWibTime, todayWib } from '../../utils/dateWib';
 import { buildAllFleetReports } from '../../utils/fleetAnalytics';
 import { getImageCandidateUrls } from '../../utils/imageUtils';
 import {
+  canAccessFleetOperationalTabs,
   canApproveEquipmentLoan,
   canApproveLoan,
   canApproveVehicleLoan,
@@ -229,7 +230,14 @@ export const LoansManagementView: React.FC = () => {
   };
 
   const isDriverRole = currentUser?.role === 'PENGEMUDI';
-  const allowFuelForm = canRecordFuel(currentUser);
+  const allowFleetOperationalTabs = canAccessFleetOperationalTabs(currentUser);
+  const allowFuelForm = allowFleetOperationalTabs && canRecordFuel(currentUser);
+
+  useEffect(() => {
+    if (!allowFleetOperationalTabs && ['OPERASIONAL', 'BBM', 'SERVIS_ANALITIK'].includes(subTab)) {
+      setSubTab('PERMOHONAN');
+    }
+  }, [allowFleetOperationalTabs, subTab]);
 
   const filteredFuelLogs = useMemo(() => {
     const q = globalSearch.trim().toLowerCase();
@@ -399,7 +407,7 @@ export const LoansManagementView: React.FC = () => {
       </div>
 
       {/* Peringatan Otomatis Servis Berkala & STNK */}
-      {fleetComplianceSummary.totalAlerts > 0 && (
+      {allowFleetOperationalTabs && fleetComplianceSummary.totalAlerts > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
           <div className="flex items-center gap-2.5">
             <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400" />
@@ -420,20 +428,24 @@ export const LoansManagementView: React.FC = () => {
         </div>
       )}
 
-      {/* 5 Sub-Tab Terpadu */}
+      {/* Sub-Tab Terpadu */}
       <div className="flex flex-wrap gap-1.5 rounded-2xl border border-[#E5EAF1] bg-white p-1.5 dark:border-slate-800 dark:bg-slate-900">
         {[
           { id: 'PERMOHONAN', label: '1. Daftar Permohonan & Persetujuan' },
           { id: 'KETERSEDIAAN', label: '2. Cek Ketersediaan Real-Time' },
-          { id: 'OPERASIONAL', label: '3. Tugas Driver, Serah Terima & Pemeliharaan' },
-          { id: 'BBM', label: '4. Pengisian BBM' },
-          {
-            id: 'SERVIS_ANALITIK',
-            label:
-              fleetComplianceSummary.totalAlerts > 0
-                ? `5. Servis, STNK & Efisiensi BBM (${fleetComplianceSummary.totalAlerts})`
-                : '5. Servis, STNK & Efisiensi BBM',
-          },
+          ...(allowFleetOperationalTabs
+            ? [
+                { id: 'OPERASIONAL', label: '3. Tugas Driver, Serah Terima & Pemeliharaan' },
+                { id: 'BBM', label: '4. Pengisian BBM' },
+                {
+                  id: 'SERVIS_ANALITIK',
+                  label:
+                    fleetComplianceSummary.totalAlerts > 0
+                      ? `5. Servis, STNK & Efisiensi BBM (${fleetComplianceSummary.totalAlerts})`
+                      : '5. Servis, STNK & Efisiensi BBM',
+                },
+              ]
+            : []),
         ].map((t) => (
           <button
             key={t.id}
@@ -810,7 +822,7 @@ export const LoansManagementView: React.FC = () => {
       )}
 
       {/* SUB-TAB 3: TUGAS DRIVER, SERAH TERIMA & PEMELIHARAAN */}
-      {subTab === 'OPERASIONAL' && (
+      {subTab === 'OPERASIONAL' && allowFleetOperationalTabs && (
         <div className="space-y-6">
           {/* Panel Penugasan & Serah Terima */}
           <div className="rounded-2xl border border-[#E5EAF1] bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
@@ -983,8 +995,8 @@ export const LoansManagementView: React.FC = () => {
         </div>
       )}
 
-      {/* SUB-TAB 4: PENGISIAN BBM (FORM KHUSUS ADMIN & PENGELOLA KENDARAAN & PERALATAN) */}
-      {subTab === 'BBM' && (
+      {/* SUB-TAB 4: PENGISIAN BBM (FORM KHUSUS ADMIN & PENGELOLA ASET & RUMAH TANGGA) */}
+      {subTab === 'BBM' && allowFleetOperationalTabs && (
         <div className="space-y-6">
           {allowFuelForm ? (
             <div className="rounded-2xl border border-[#E5EAF1] bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
@@ -1366,7 +1378,7 @@ export const LoansManagementView: React.FC = () => {
       )}
 
       {/* SUB-TAB 5: PERINGATAN SERVIS, PAJAK STNK & ANALISIS EFISIENSI BBM */}
-      {subTab === 'SERVIS_ANALITIK' && (
+      {subTab === 'SERVIS_ANALITIK' && allowFleetOperationalTabs && (
         <FleetComplianceAndFuelPanel
           canManage={canManageVehicles(currentUser)}
           onScheduleService={openMaintenanceForVehicle}

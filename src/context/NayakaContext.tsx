@@ -62,15 +62,26 @@ import {
   changeServerPassword,
   clearServerGasUrl,
   commitOperationsToGas,
+  fetchAdminBackupSnapshot,
   fetchServerBootstrap,
   fetchServerGasStatus,
   pullSnapshotFromGas,
+  restoreBackupSnapshot,
   safeParseJsonResponse,
   saveServerGasUrl,
   ServerGasStatus,
   testServerGasConnection,
   uploadImageToDriveOrDataUrl,
 } from '../services/gasSync';
+import {
+  BackupFormat,
+  BackupSheetsMap,
+  exportBackupCsv,
+  exportBackupExcel,
+  exportBackupJson,
+  RestoreMode,
+  snapshotToSheetsMap,
+} from '../utils/backupRestore';
 import { generateSalt, generateSecretResetCode, hashPassword, uid, verifyPassword } from '../utils/crypto';
 import { addDaysWib, expandDateRange, formatTanggalId, getGreetingWib, nowWibIso, todayWib } from '../utils/dateWib';
 import { buildAllFleetReports } from '../utils/fleetAnalytics';
@@ -387,6 +398,27 @@ interface NayakaContextValue {
   saveCategory: (category: Omit<Category, 'id'> & { id?: string }) => Promise<void>;
   deleteCategory: (id: string) => Promise<{ ok: boolean; error?: string }>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  exportBackupData: (
+    format: BackupFormat,
+    selectedSheets?: string[]
+  ) => Promise<{
+    ok: boolean;
+    filename?: string;
+    totalSheets?: number;
+    totalRows?: number;
+    error?: string;
+  }>;
+  restoreBackupData: (
+    sheets: BackupSheetsMap,
+    mode: RestoreMode,
+    selectedSheets?: string[]
+  ) => Promise<{
+    ok: boolean;
+    message?: string;
+    error?: string;
+    totalRecords?: number;
+    restoredSheets?: string[];
+  }>;
   resetDemoData: () => Promise<void>;
 
   // Notifications
@@ -3808,6 +3840,201 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [currentUser, performLogin, pushToast, syncNow, testServerGasConfig]
   );
 
+  const exportBackupData = useCallback(
+    async (
+      format: BackupFormat,
+      selectedSheets?: string[]
+    ): Promise<{
+      ok: boolean;
+      filename?: string;
+      totalSheets?: number;
+      totalRows?: number;
+      error?: string;
+    }> => {
+      if (!isAdmin(currentUser)) {
+        return { ok: false, error: 'Khusus Administrator yang dapat mengekspor backup data.' };
+      }
+
+      let sheetsMap: BackupSheetsMap | null = null;
+      let sourceLabel = gasStatus.configured ? 'Google Sheets (GAS)' : 'Server Bersama NAYAKA';
+
+      if (gasStatus.backendAvailable) {
+        const srvRes = await fetchAdminBackupSnapshot(authTokenRef.current);
+        if (srvRes.authRequired) {
+          persistAuthToken(null);
+          setServerAuthActive(false);
+          openReauthModal(
+            srvRes.error || 'Masukkan password Administrator untuk mengekspor cadangan lengkap beserta akun.',
+            undefined
+          );
+          return { ok: false, error: srvRes.error };
+        }
+        if (srvRes.ok && srvRes.sheets) {
+          sheetsMap = srvRes.sheets;
+        } else if (!srvRes.staticFallback) {
+          return { ok: false, error: srvRes.error || 'Gagal mengambil data backup dari server.' };
+        }
+      }
+
+      if (!sheetsMap) {
+        sheetsMap = snapshotToSheetsMap(dataRef.current);
+        sourceLabel = gasStatus.configured ? 'Google Sheets (Statis)' : 'Memori Aplikasi';
+      }
+
+      const exportedAt = nowWibIso();
+      const metadata = {
+        exportedAt,
+        exportedBy: currentUser?.nama || currentUser?.username || 'Administrator',
+        sourceLabel,
+      };
+
+      const result =
+        format === 'EXCEL'
+          ? exportBackupExcel(sheetsMap, metadata, selectedSheets)
+          : format === 'CSV'
+          ? exportBackupCsv(sheetsMap, metadata, selectedSheets)
+          : exportBackupJson(sheetsMap, metadata, selectedSheets);
+
+      try {
+        localStorage.setItem(
+          'nayaka_last_backup_info',
+          JSON.stringify({
+            exportedAt,
+            format,
+            filename: result.filename,
+            totalSheets: result.totalSheets,
+            totalRows: result.totalRows,
+          })
+        );
+      } catch {
+        // abaikan
+      }
+
+      await writeAudit(
+        'EKSPOR_BACKUP',
+        'Database',
+        format,
+        `Ekspor ${format}: ${result.totalSheets} tabel, ${result.totalRows} baris (${result.filename}).`
+      );
+      await refreshData();
+
+      pushToast({
+        title: `Backup ${format} Berhasil Diunduh`,
+        message: `${result.filename} (${result.totalRows} baris pada ${result.totalSheets} tabel).`,
+        variant: 'success',
+      });
+
+      return { ok: true, ...result };
+    },
+    [
+      currentUser,
+      gasStatus.backendAvailable,
+      gasStatus.configured,
+      openReauthModal,
+      persistAuthToken,
+      pushToast,
+      refreshData,
+      writeAudit,
+    ]
+  );
+
+  const restoreBackupData = useCallback(
+    async (
+      sheets: BackupSheetsMap,
+      mode: RestoreMode,
+      selectedSheets?: string[]
+    ): Promise<{
+      ok: boolean;
+      message?: string;
+      error?: string;
+      totalRecords?: number;
+      restoredSheets?: string[];
+    }> => {
+      if (!isAdmin(currentUser)) {
+        return { ok: false, error: 'Khusus Administrator yang dapat memulihkan backup data.' };
+      }
+
+      setIsSyncing(true);
+      try {
+        const res = await restoreBackupSnapshot({ sheets, mode, selectedSheets }, authTokenRef.current);
+        if (res.authRequired) {
+          persistAuthToken(null);
+          setServerAuthActive(false);
+          openReauthModal(
+            res.error || 'Masukkan password Administrator untuk memulihkan backup ke server & Google Sheets.',
+            undefined
+          );
+          return { ok: false, error: res.error };
+        }
+        if (!res.ok) {
+          pushToast({
+            title: 'Pemulihan Backup Gagal',
+            message: res.error || 'Terjadi kesalahan saat memulihkan data backup.',
+            variant: 'error',
+          });
+          return { ok: false, error: res.error };
+        }
+
+        const syncedAt = res.lastSyncedAt || nowWibIso();
+        if (res.data) {
+          const nextSnap = normalizeRemoteSnapshot(res.data, dataRef.current.settings, syncedAt);
+          lastPullAtRef.current = Date.now();
+          if (res.version) serverVersionRef.current = res.version;
+          setGasStatus((prev) => ({
+            ...prev,
+            version: res.version ?? prev.version,
+            lastSyncedAt: syncedAt,
+            lastError: null,
+            hasSharedData: true,
+          }));
+          applySnapshotAndSyncUser(nextSnap);
+        } else if (res.localOnly) {
+          const targetSet = new Set(
+            selectedSheets && selectedSheets.length > 0 ? selectedSheets : Object.keys(sheets)
+          );
+          const currentAsMap = snapshotToSheetsMap(dataRef.current);
+          const mergedMap: BackupSheetsMap = { ...currentAsMap };
+          for (const sheetName of targetSet) {
+            if (!sheets[sheetName]) continue;
+            if (mode === 'REPLACE') {
+              mergedMap[sheetName] = sheets[sheetName];
+            } else {
+              const keyField = sheetName === 'Settings' ? 'key' : 'id';
+              const byKey = new Map(
+                (mergedMap[sheetName] || []).map((r) => [String(r[keyField] ?? ''), r])
+              );
+              for (const rec of sheets[sheetName]) {
+                const k = String(rec[keyField] ?? '');
+                if (k) byKey.set(k, { ...(byKey.get(k) || {}), ...rec });
+              }
+              mergedMap[sheetName] = Array.from(byKey.values());
+            }
+          }
+          const nextSnap = normalizeRemoteSnapshot(mergedMap, dataRef.current.settings, syncedAt);
+          applySnapshotAndSyncUser(nextSnap);
+        }
+
+        pushToast({
+          title: 'Pemulihan Data Berhasil',
+          message:
+            res.message ||
+            `${res.totalRecords ?? 0} baris pada ${res.restoredSheets?.length ?? 0} tabel berhasil dipulihkan.`,
+          variant: 'success',
+        });
+
+        return {
+          ok: true,
+          message: res.message,
+          totalRecords: res.totalRecords,
+          restoredSheets: res.restoredSheets,
+        };
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [applySnapshotAndSyncUser, currentUser, openReauthModal, persistAuthToken, pushToast]
+  );
+
   const resetDemoData = useCallback(async () => {
     if (!isAdmin(currentUser)) return;
     if (gasStatus.configured || gasStatus.backendAvailable) {
@@ -3945,6 +4172,8 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     saveCategory,
     deleteCategory,
     updateSettings,
+    exportBackupData,
+    restoreBackupData,
     resetDemoData,
     markNotificationRead,
     markAllNotificationsRead,

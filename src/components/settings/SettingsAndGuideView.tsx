@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Archive,
   BookOpen,
   CheckCircle2,
   CheckSquare,
@@ -21,6 +22,7 @@ import { useNayaka } from '../../context/NayakaContext';
 import { Category, Unit } from '../../types/nayaka';
 import { isAdmin } from '../../utils/rbac';
 import { ModalShell } from '../common/ModalShell';
+import { BackupRestorePanel } from './BackupRestorePanel';
 
 const TEST_CHECKLIST = [
   'Buka aplikasi di browser laptop/HP -> Splash Screen logo NAYAKA muncul lalu masuk Start Screen dengan Footer resmi rata tengah bawah.',
@@ -30,7 +32,7 @@ const TEST_CHECKLIST = [
   'Rekam Agenda dengan lokasi "Virtual / Zoom Meeting" di jam yang sama dengan agenda lain -> pastikan tidak terblokir benturan ruangan fisik.',
   'Rekam Agenda dengan mencentang "Alokasi Mobil Dinas Terintegrasi" -> pastikan record PeminjamanMobil otomatis terbuat berstatus Disetujui.',
   'Masuk sebagai Pegawai -> Ajukan Peminjaman Mobil + Laptop/Kamera multi-hari -> klik tombol WhatsApp ke Admin TURT -> masuk sebagai Pengelola Kendaraan vs Pengelola Peralatan untuk uji pemisahan kewenangan.',
-  'Masuk sebagai Pengemudi -> buka Peminjaman sub-tab 3 -> input Odometer Awal, lalu Selesaikan Perjalanan dengan Odometer Akhir & Kendala.',
+  'Masuk sebagai Admin atau Pengelola Aset & Rumah Tangga -> buka Peminjaman sub-tab 3 (Tugas Driver, Serah Terima & Pemeliharaan), sub-tab 4 (Pengisian BBM), dan sub-tab 5 (Servis, STNK & Efisiensi BBM) -> pastikan peran lain hanya dapat melihat sub-tab 1 & 2.',
   'Masuk sebagai Admin -> buka Kelola Data Driver -> tambah/edit driver baru.',
   'Buka Cetak Lembar & PDF -> periksa Kop Surat Kanwil DJPb Lampung, paginasi 20 baris, blok tanda tangan -> klik Ekspor PDF.',
   'Ubah tema Dark Mode & Light Mode di pojok kanan atas dan uji instalasi PWA ke layar utama HP.',
@@ -60,7 +62,7 @@ export const SettingsAndGuideView: React.FC = () => {
     pushToast,
   } = useNayaka();
 
-  const [tab, setTab] = useState<'CONFIG' | 'GUIDE' | 'CHECKLIST'>(
+  const [tab, setTab] = useState<'CONFIG' | 'BACKUP' | 'GUIDE' | 'CHECKLIST'>(
     isAdmin(currentUser) ? 'CONFIG' : 'GUIDE'
   );
 
@@ -328,6 +330,18 @@ export const SettingsAndGuideView: React.FC = () => {
               <span>Konfigurasi Admin</span>
             </button>
           )}
+          {adminAccess && (
+            <button
+              type="button"
+              onClick={() => setTab('BACKUP')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold ${
+                tab === 'BACKUP' ? 'bg-[#092653] text-white' : 'text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <Archive className="h-3.5 w-3.5" />
+              <span>Backup &amp; Pemulihan</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setTab('GUIDE')}
@@ -336,7 +350,7 @@ export const SettingsAndGuideView: React.FC = () => {
             }`}
           >
             <BookOpen className="h-3.5 w-3.5" />
-            <span>Panduan Setup & PWA</span>
+            <span>Panduan Setup &amp; PWA</span>
           </button>
           <button
             type="button"
@@ -350,6 +364,8 @@ export const SettingsAndGuideView: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {tab === 'BACKUP' && adminAccess && <BackupRestorePanel />}
 
       {tab === 'CONFIG' && adminAccess && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
@@ -696,6 +712,31 @@ export const SettingsAndGuideView: React.FC = () => {
               </div>
             </div>
           </form>
+
+            {/* Pintasan Cepat Backup Periodik */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E5EAF1] bg-white p-5 text-xs dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex items-start gap-3">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#092653] text-[#D9AA43]">
+                  <Archive className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="font-display text-sm font-bold text-[#092653] dark:text-white">
+                    Pencadangan &amp; Pemulihan Data (Excel / CSV / JSON)
+                  </h3>
+                  <p className="mt-0.5 text-[11px] text-[#64748B] dark:text-slate-400">
+                    Unduh arsip cadangan periodik seluruh 22 tabel aplikasi atau unggah kembali berkas backup untuk pemulihan data.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTab('BACKUP')}
+                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-[#092653] px-4 font-semibold text-white hover:bg-[#183D6B]"
+              >
+                <Archive className="h-3.5 w-3.5 text-[#D9AA43]" />
+                <span>Buka Backup &amp; Pemulihan</span>
+              </button>
+            </div>
           </div>
 
           {/* Manajemen Dinamis Kategori & Unit Organisasi */}

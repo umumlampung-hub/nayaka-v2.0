@@ -250,6 +250,11 @@ export function canAccessAttendanceManagement(user: User | null): boolean {
   return user.role === 'ADMIN' || user.role === 'PENGELOLA_DINAS_LUAR';
 }
 
+export function canAccessFleetOperationalTabs(user: User | null): boolean {
+  if (!user) return false;
+  return user.role === 'ADMIN' || user.role === 'PENGELOLA_ASET';
+}
+
 export function canAccessMenu(user: User | null, menu: MenuViewId): boolean {
   if (!user) return false;
   if (user.role === 'TAMU') {

@@ -767,3 +767,195 @@ export async function uploadImageToDriveOrDataUrl(
   }
   return { url: compressed.compactDataUrl, storedInDrive: false };
 }
+
+export async function fetchAdminBackupSnapshot(authToken: string | null): Promise<{
+  ok: boolean;
+  staticFallback?: boolean;
+  authRequired?: boolean;
+  error?: string;
+  exportedAt?: string;
+  exportedBy?: string;
+  sheets?: Record<string, Array<Record<string, unknown>>>;
+}> {
+  try {
+    const resp = await fetch('/api/admin/backup', {
+      method: 'GET',
+      credentials: 'include',
+      headers: buildAuthHeaders(authToken),
+    });
+    const parsed = await safeParseJsonResponse<{
+      ok?: boolean;
+      error?: string;
+      exportedAt?: string;
+      exportedBy?: string;
+      sheets?: Record<string, Array<Record<string, unknown>>>;
+    }>(resp);
+
+    if (!parsed.isJson) {
+      return { ok: false, staticFallback: true };
+    }
+    if (resp.status === 401 || resp.status === 403) {
+      return {
+        ok: false,
+        authRequired: true,
+        error: parsed.data?.error || 'Verifikasi sesi Administrator diperlukan untuk mengekspor backup penuh.',
+      };
+    }
+    if (!resp.ok || !parsed.data?.ok || !parsed.data.sheets) {
+      return {
+        ok: false,
+        error: parsed.data?.error || `Gagal mengunduh snapshot backup (HTTP ${resp.status}).`,
+      };
+    }
+    return {
+      ok: true,
+      exportedAt: parsed.data.exportedAt,
+      exportedBy: parsed.data.exportedBy,
+      sheets: parsed.data.sheets,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Gagal menghubungi server untuk ekspor backup.',
+    };
+  }
+}
+
+export async function restoreBackupSnapshot(
+  payload: {
+    sheets: Record<string, Array<Record<string, unknown>>>;
+    mode: 'MERGE' | 'REPLACE';
+    selectedSheets?: string[];
+  },
+  authToken: string | null
+): Promise<{
+  ok: boolean;
+  localOnly?: boolean;
+  authRequired?: boolean;
+  message?: string;
+  error?: string;
+  restoredSheets?: string[];
+  totalRecords?: number;
+  version?: number;
+  lastSyncedAt?: string | null;
+  data?: Partial<Record<string, unknown[]>> | null;
+}> {
+  try {
+    const resp = await fetch('/api/admin/restore', {
+      method: 'POST',
+      credentials: 'include',
+      headers: buildAuthHeaders(authToken, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload),
+    });
+    const parsed = await safeParseJsonResponse<{
+      ok?: boolean;
+      message?: string;
+      error?: string;
+      restoredSheets?: string[];
+      totalRecords?: number;
+      version?: number;
+      lastSyncedAt?: string | null;
+      data?: Partial<Record<string, unknown[]>>;
+    }>(resp);
+
+    if (!parsed.isJson) {
+      const staticUrl = loadStaticGasUrl();
+      const targetNames =
+        payload.selectedSheets && payload.selectedSheets.length > 0
+          ? payload.selectedSheets.filter((s) => Array.isArray(payload.sheets[s]))
+          : Object.keys(payload.sheets);
+
+      if (!staticUrl) {
+        return {
+          ok: true,
+          localOnly: true,
+          restoredSheets: targetNames,
+          totalRecords: targetNames.reduce((acc, s) => acc + (payload.sheets[s]?.length || 0), 0),
+          message: 'Data backup dipulihkan pada pratinjau lokal.',
+        };
+      }
+
+      const filteredSheets: Record<string, Array<Record<string, unknown>>> = {};
+      for (const s of targetNames) {
+        filteredSheets[s] = payload.sheets[s] || [];
+      }
+
+      if (payload.mode === 'REPLACE') {
+        const directResp = await fetch(staticUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          redirect: 'follow',
+          body: JSON.stringify({ action: 'replaceAll', sheets: filteredSheets }),
+        });
+        const directParsed = await safeParseJsonResponse<{ ok?: boolean; error?: string }>(directResp);
+        if (!directParsed.isJson || !directParsed.data?.ok) {
+          const ops: SnapshotOperation[] = [];
+          for (const [sheetName, rows] of Object.entries(filteredSheets)) {
+            for (const rec of rows) {
+              ops.push({ type: 'upsert', sheet: sheetName, record: rec });
+            }
+          }
+          for (let i = 0; i < ops.length; i += 80) {
+            const batchRes = await pushDirectToGasUrl(staticUrl, ops.slice(i, i + 80));
+            if (!batchRes.ok) {
+              return { ok: false, error: batchRes.message };
+            }
+          }
+        }
+      } else {
+        const ops: SnapshotOperation[] = [];
+        for (const [sheetName, rows] of Object.entries(filteredSheets)) {
+          for (const rec of rows) {
+            ops.push({ type: 'upsert', sheet: sheetName, record: rec });
+          }
+        }
+        for (let i = 0; i < ops.length; i += 80) {
+          const batchRes = await pushDirectToGasUrl(staticUrl, ops.slice(i, i + 80));
+          if (!batchRes.ok) {
+            return { ok: false, error: batchRes.message };
+          }
+        }
+      }
+
+      const pulled = await pullDirectFromGasUrl(staticUrl);
+      return {
+        ok: true,
+        restoredSheets: targetNames,
+        totalRecords: targetNames.reduce((acc, s) => acc + (filteredSheets[s]?.length || 0), 0),
+        lastSyncedAt: pulled.lastSyncedAt || new Date().toISOString(),
+        data: pulled.ok ? pulled.data : null,
+        message: 'Backup berhasil dipulihkan langsung ke Google Sheets.',
+      };
+    }
+
+    if (resp.status === 401 || resp.status === 403) {
+      return {
+        ok: false,
+        authRequired: true,
+        error: parsed.data?.error || 'Sesi Administrator kedaluwarsa. Masukkan password Admin untuk memulihkan data.',
+      };
+    }
+
+    if (!resp.ok || !parsed.data?.ok) {
+      return {
+        ok: false,
+        error: parsed.data?.error || `Pemulihan backup gagal (HTTP ${resp.status}).`,
+      };
+    }
+
+    return {
+      ok: true,
+      message: parsed.data.message,
+      restoredSheets: parsed.data.restoredSheets,
+      totalRecords: parsed.data.totalRecords,
+      version: parsed.data.version,
+      lastSyncedAt: parsed.data.lastSyncedAt,
+      data: parsed.data.data ?? null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Gagal menghubungi server saat memulihkan backup.',
+    };
+  }
+}

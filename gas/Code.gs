@@ -219,12 +219,17 @@ function sheetToObjects(sheetName) {
   };
   var timeCols = { waktuMulai: true, waktuSelesai: true, jam: true };
   var arrayCols = { pimpinanIds: true, equipmentIds: true, items: true };
+  var keyField = sheetName === 'Settings' ? 'key' : 'id';
   var rows = [];
   for (var r = 1; r < data.length; r++) {
     var obj = {};
+    var hasAnyValue = false;
     for (var c = 0; c < headers.length; c++) {
       var col = headers[c];
       var val = data[r][c];
+      if (val !== '' && val !== null && val !== undefined) {
+        hasAnyValue = true;
+      }
       if (val instanceof Date) {
         if (timeCols[col]) {
           val = Utilities.formatDate(val, tz, 'HH:mm');
@@ -243,7 +248,9 @@ function sheetToObjects(sheetName) {
       }
       obj[col] = val;
     }
-    rows.push(obj);
+    if (hasAnyValue && String(obj[keyField] || '').trim() !== '') {
+      rows.push(obj);
+    }
   }
   return rows;
 }
@@ -294,6 +301,56 @@ function upsertRow(sheetName, record) {
     sheet.appendRow(rowValues);
   }
   return record;
+}
+
+function replaceSheetRows(sheetName, records) {
+  var headers = SHEET_SCHEMAS[sheetName];
+  if (!headers) throw new Error('Sheet tidak dikenal: ' + sheetName);
+
+  var list = Array.isArray(records) ? records : [];
+  if (sheetName === 'Settings') {
+    for (var s = 0; s < list.length; s++) {
+      if (list[s] && list[s].key === 'secondarySpreadsheetId') {
+        var parsedSecId = extractSpreadsheetId(list[s].value);
+        try {
+          if (parsedSecId) {
+            PropertiesService.getScriptProperties().setProperty(SECONDARY_PROP_KEY, parsedSecId);
+          } else {
+            PropertiesService.getScriptProperties().deleteProperty(SECONDARY_PROP_KEY);
+          }
+          _cachedSecondarySpreadsheet = null;
+          if (parsedSecId) inisiasiSpreadsheetKedua();
+        } catch (e) {}
+      }
+    }
+  }
+
+  var sheet = getSheet(sheetName);
+  var lastRow = sheet.getLastRow();
+  var colsToClear = Math.max(sheet.getLastColumn(), headers.length);
+  if (lastRow > 1) {
+    sheet.getRange(2, 1, lastRow - 1, colsToClear).clearContent();
+  }
+
+  if (list.length === 0) return 0;
+
+  var formatted = [];
+  for (var i = 0; i < list.length; i++) {
+    var rec = list[i];
+    if (!rec || typeof rec !== 'object') continue;
+    if (sheetName === 'Settings' && String(rec.key || '') === 'gasWebAppUrl') continue;
+    formatted.push(headers.map(function(h) {
+      var v = rec[h];
+      if (v === undefined || v === null) return '';
+      if (typeof v === 'object') return JSON.stringify(v);
+      return v;
+    }));
+  }
+
+  if (formatted.length > 0) {
+    sheet.getRange(2, 1, formatted.length, headers.length).setValues(formatted);
+  }
+  return formatted.length;
 }
 
 function deleteRowById(sheetName, idVal) {
@@ -419,6 +476,20 @@ function doPost(e) {
         }
       }
       return jsonResponse({ ok: true, processed: processed });
+    }
+
+    if (action === 'replaceAll') {
+      var sheetsPayload = body.sheets || {};
+      var restoredSheets = 0;
+      var restoredRows = 0;
+      var sheetKeys = Object.keys(sheetsPayload);
+      for (var k = 0; k < sheetKeys.length; k++) {
+        var sName = sheetKeys[k];
+        if (!SHEET_SCHEMAS[sName]) continue;
+        restoredRows += replaceSheetRows(sName, sheetsPayload[sName]);
+        restoredSheets++;
+      }
+      return jsonResponse({ ok: true, restoredSheets: restoredSheets, restoredRows: restoredRows });
     }
 
     if (action === 'uploadDriveFile') {

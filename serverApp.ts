@@ -728,6 +728,72 @@ async function forwardBatchToGas(
   return { ok: false, error: errMsg };
 }
 
+async function forwardReplaceAllToGas(
+  sheets: Record<string, Array<Record<string, unknown>>>,
+  previousSheets: Record<string, Array<Record<string, unknown>>>
+): Promise<{ ok: boolean; error?: string }> {
+  const cfg = resolveEffectiveGasConfig();
+  if (!cfg.url) {
+    return { ok: true };
+  }
+
+  const resp = await fetch(cfg.url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    redirect: 'follow',
+    signal: createGasAbortSignal(),
+    body: JSON.stringify({ action: 'replaceAll', sheets }),
+  });
+
+  if (!resp.ok) {
+    return { ok: false, error: `GAS merespons HTTP ${resp.status}` };
+  }
+  const parsed = await safeReadJson<{ ok?: boolean; error?: string }>(resp);
+  if (!parsed.ok || !parsed.data) {
+    const errMsg = parsed.error || 'Respons GAS bukan JSON yang valid.';
+    lastGasError = errMsg;
+    return { ok: false, error: errMsg };
+  }
+
+  if (parsed.data.ok) {
+    sharedState.lastGasSyncAt = new Date().toISOString();
+    lastGasPullEpochMs = Date.now();
+    lastGasError = null;
+    return { ok: true };
+  }
+
+  // Kompatibilitas mundur jika deployment GAS masih versi lama yang belum punya action 'replaceAll'
+  if (String(parsed.data.error || '').toLowerCase().includes('aksi tidak dikenali')) {
+    const ops: Array<{ type: 'upsert' | 'delete'; sheet: string; record?: Record<string, unknown>; id?: string }> = [];
+    for (const [sheetName, nextRows] of Object.entries(sheets)) {
+      const keyField = sheetName === 'Settings' ? 'key' : 'id';
+      const nextKeys = new Set(nextRows.map((r) => String(r[keyField] ?? '')).filter(Boolean));
+      const oldRows = previousSheets[sheetName] || [];
+      for (const oldRow of oldRows) {
+        const oldKey = String(oldRow[keyField] ?? '');
+        if (oldKey && !nextKeys.has(oldKey)) {
+          ops.push({ type: 'delete', sheet: sheetName, id: oldKey });
+        }
+      }
+      for (const rec of nextRows) {
+        ops.push({ type: 'upsert', sheet: sheetName, record: rec });
+      }
+    }
+    const chunkSize = 80;
+    for (let i = 0; i < ops.length; i += chunkSize) {
+      const batchRes = await forwardBatchToGas(ops.slice(i, i + chunkSize));
+      if (!batchRes.ok) {
+        return { ok: false, error: batchRes.error };
+      }
+    }
+    return { ok: true };
+  }
+
+  const errMsg = parsed.data.error || 'Gagal memulihkan snapshot ke GAS.';
+  lastGasError = errMsg;
+  return { ok: false, error: errMsg };
+}
+
 export function createNayakaApiApp(): Express {
   const app = express();
   app.set('trust proxy', 1);
@@ -1167,6 +1233,223 @@ export function createNayakaApiApp(): Express {
       message: 'Koneksi ke Google Apps Script & Google Sheets berhasil terverifikasi.',
       lastSyncedAt: sharedState.lastGasSyncAt,
       version: sharedState.version,
+    });
+  });
+
+  // --- ADMIN BACKUP & RESTORE ROUTES ---
+  app.get('/api/admin/backup', async (req: AuthenticatedRequest, res: Response) => {
+    if (!req.authUser || req.authUser.role !== 'ADMIN') {
+      res.status(401).json({ ok: false, error: 'Khusus Administrator yang terautentikasi.' });
+      return;
+    }
+    if (!verifyCsrfIfCookieAuth(req)) {
+      res.status(403).json({ ok: false, error: 'Validasi CSRF gagal.' });
+      return;
+    }
+    const cfg = resolveEffectiveGasConfig();
+    if (cfg.url) {
+      await pullFromGasToServerCache(true);
+    }
+
+    const fullSheets: Record<string, Array<Record<string, unknown>>> = {};
+    for (const name of ALLOWED_SHEETS) {
+      if (name === 'Users') {
+        const rows = sharedState.sheets.Users || [];
+        fullSheets.Users =
+          rows.length > 0 ? rows : (getEffectiveServerUsers() as unknown as Array<Record<string, unknown>>);
+      } else if (name === 'Settings') {
+        fullSheets.Settings = sanitizeSettingsRows(sharedState.sheets.Settings || []);
+      } else {
+        fullSheets[name] = sharedState.sheets[name] || [];
+      }
+    }
+
+    res.json({
+      ok: true,
+      exportedAt: new Date().toISOString(),
+      exportedBy: req.authUser.nama || req.authUser.username,
+      version: sharedState.version,
+      lastSyncedAt: sharedState.lastGasSyncAt,
+      sheets: fullSheets,
+    });
+  });
+
+  app.post('/api/admin/restore', async (req: AuthenticatedRequest, res: Response) => {
+    if (!req.authUser || req.authUser.role !== 'ADMIN') {
+      res.status(401).json({ ok: false, error: 'Khusus Administrator yang terautentikasi.' });
+      return;
+    }
+    if (!verifyCsrfIfCookieAuth(req)) {
+      res.status(403).json({ ok: false, error: 'Validasi CSRF gagal.' });
+      return;
+    }
+
+    const mode: 'MERGE' | 'REPLACE' = req.body?.mode === 'REPLACE' ? 'REPLACE' : 'MERGE';
+    const rawSheets = req.body?.sheets;
+    if (!rawSheets || typeof rawSheets !== 'object') {
+      res.status(400).json({ ok: false, error: 'Payload data backup tidak valid.' });
+      return;
+    }
+
+    const requestedSelection = Array.isArray(req.body?.selectedSheets)
+      ? new Set((req.body.selectedSheets as unknown[]).map((s) => String(s)))
+      : null;
+
+    const cfg = resolveEffectiveGasConfig();
+    if (cfg.url) {
+      await pullFromGasToServerCache(true);
+    }
+
+    const prevSheetsBackup = JSON.parse(JSON.stringify(sharedState.sheets)) as Record<
+      string,
+      Array<Record<string, unknown>>
+    >;
+    const prevHasData = sharedState.hasRemoteOrClientData;
+
+    const existingUsers = getEffectiveServerUsers();
+    const existingUsersById = new Map(existingUsers.map((u) => [u.id, u]));
+    const seedUsersById = new Map(serverSeedUsers.map((u) => [u.id, u]));
+    const fallbackAdmin = existingUsers.find((u) => u.role === 'ADMIN' && u.status === 'AKTIF') || serverSeedUsers[0];
+
+    const normalizedIncoming: Record<string, Array<Record<string, unknown>>> = {};
+    const restoredSheets: string[] = [];
+    let totalRecords = 0;
+
+    for (const sheetName of ALLOWED_SHEETS) {
+      if (requestedSelection && !requestedSelection.has(sheetName)) continue;
+      const incomingRows = (rawSheets as Record<string, unknown>)[sheetName];
+      if (!Array.isArray(incomingRows)) continue;
+
+      const keyField = sheetName === 'Settings' ? 'key' : 'id';
+      const cleanedRows: Array<Record<string, unknown>> = [];
+
+      for (const item of incomingRows) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = { ...(item as Record<string, unknown>) };
+        const keyVal = String(rec[keyField] ?? '').trim();
+        if (!keyVal) continue;
+        if (sheetName === 'Settings' && keyVal === 'gasWebAppUrl') continue;
+
+        if (sheetName === 'Users') {
+          const existing = existingUsersById.get(keyVal) || seedUsersById.get(keyVal);
+          if (!rec.passwordHash || !rec.salt) {
+            if (existing?.passwordHash && existing?.salt) {
+              rec.passwordHash = existing.passwordHash;
+              rec.salt = existing.salt;
+            } else {
+              const salt = crypto.randomBytes(16).toString('hex');
+              rec.salt = salt;
+              rec.passwordHash = sha256Password('Nayaka2027!', salt);
+            }
+          }
+        }
+        cleanedRows.push(rec);
+      }
+
+      if (sheetName === 'Users' && mode === 'REPLACE') {
+        const hasActiveAdmin = cleanedRows.some((u) => u.role === 'ADMIN' && u.status === 'AKTIF');
+        if (!hasActiveAdmin && fallbackAdmin) {
+          cleanedRows.unshift(fallbackAdmin as unknown as Record<string, unknown>);
+        }
+      }
+
+      normalizedIncoming[sheetName] = cleanedRows;
+      restoredSheets.push(sheetName);
+      totalRecords += cleanedRows.length;
+    }
+
+    if (restoredSheets.length === 0) {
+      res.status(400).json({ ok: false, error: 'Tidak ada tabel NAYAKA yang valid untuk dipulihkan.' });
+      return;
+    }
+
+    const auditEntry: Record<string, unknown> = {
+      id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+      userId: req.authUser.uid,
+      userNama: req.authUser.nama || req.authUser.username,
+      role: req.authUser.role,
+      aksi: 'RESTORE_BACKUP',
+      entitas: 'Database',
+      recordId: mode,
+      detailPerubahan: `Pemulihan backup (${mode}): ${restoredSheets.length} tabel, ${totalRecords} baris (${restoredSheets.join(', ')}).`,
+    };
+
+    try {
+      if (mode === 'REPLACE') {
+        for (const sheetName of restoredSheets) {
+          sharedState.sheets[sheetName] = normalizedIncoming[sheetName];
+        }
+        upsertRecordInSharedState('AuditLog', auditEntry);
+        sharedState.hasRemoteOrClientData = true;
+
+        if (cfg.url) {
+          const gasPayload: Record<string, Array<Record<string, unknown>>> = { ...normalizedIncoming };
+          if (!gasPayload.AuditLog) {
+            gasPayload.AuditLog = sharedState.sheets.AuditLog || [];
+          }
+          const gasRes = await forwardReplaceAllToGas(gasPayload, prevSheetsBackup);
+          if (!gasRes.ok) {
+            sharedState.sheets = prevSheetsBackup;
+            sharedState.hasRemoteOrClientData = prevHasData;
+            res.status(502).json({
+              ok: false,
+              error: gasRes.error || 'Gagal menyinkronkan pemulihan data ke Google Sheets.',
+            });
+            return;
+          }
+        }
+      } else {
+        const ops: Array<{ type: 'upsert'; sheet: string; record: Record<string, unknown> }> = [];
+        for (const sheetName of restoredSheets) {
+          for (const rec of normalizedIncoming[sheetName]) {
+            const stored = upsertRecordInSharedState(sheetName, rec);
+            ops.push({ type: 'upsert', sheet: sheetName, record: stored });
+          }
+        }
+        const storedAudit = upsertRecordInSharedState('AuditLog', auditEntry);
+        ops.push({ type: 'upsert', sheet: 'AuditLog', record: storedAudit });
+
+        if (cfg.url && ops.length > 0) {
+          const chunkSize = 80;
+          for (let i = 0; i < ops.length; i += chunkSize) {
+            const gasRes = await forwardBatchToGas(ops.slice(i, i + chunkSize));
+            if (!gasRes.ok) {
+              sharedState.sheets = prevSheetsBackup;
+              sharedState.hasRemoteOrClientData = prevHasData;
+              res.status(502).json({
+                ok: false,
+                error: gasRes.error || 'Gagal menyinkronkan pemulihan data ke Google Sheets.',
+              });
+              return;
+            }
+          }
+        }
+      }
+    } catch (err) {
+      sharedState.sheets = prevSheetsBackup;
+      sharedState.hasRemoteOrClientData = prevHasData;
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Terjadi kegagalan saat memulihkan backup.',
+      });
+      return;
+    }
+
+    sharedState.version += 1;
+    sharedState.updatedAt = new Date().toISOString();
+    persistSharedState();
+    broadcastSseUpdate('backup-restored');
+
+    res.json({
+      ok: true,
+      mode,
+      restoredSheets,
+      totalRecords,
+      version: sharedState.version,
+      lastSyncedAt: sharedState.lastGasSyncAt,
+      data: sanitizeSheetsForClient(sharedState.sheets),
+      message: `Pemulihan (${mode === 'REPLACE' ? 'Pulihkan Penuh' : 'Gabung & Perbarui'}) berhasil: ${totalRecords} baris pada ${restoredSheets.length} tabel.`,
     });
   });
 
