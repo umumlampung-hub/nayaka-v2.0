@@ -40,6 +40,12 @@ const NotificationsView = lazy(() =>
 const SettingsAndGuideView = lazy(() =>
   import('./components/settings/SettingsAndGuideView').then((m) => ({ default: m.SettingsAndGuideView }))
 );
+const FinanceManagementView = lazy(() =>
+  import('./components/finance/FinanceManagementView').then((m) => ({ default: m.FinanceManagementView }))
+);
+const AtkAndResidenceView = lazy(() =>
+  import('./components/assets/AtkAndResidenceView').then((m) => ({ default: m.AtkAndResidenceView }))
+);
 
 const ViewLoadingFallback: React.FC = () => (
   <div className="flex min-h-[260px] items-center justify-center rounded-2xl border border-[#E5EAF1] bg-white p-8 dark:border-slate-800 dark:bg-slate-900">
@@ -141,6 +147,10 @@ const NayakaRouter: React.FC = () => {
         return <TimeAnalyticsView />;
       case 'peminjaman':
         return <LoansManagementView />;
+      case 'atk-rumah-dinas':
+        return <AtkAndResidenceView />;
+      case 'pengelolaan-keuangan':
+        return <FinanceManagementView />;
       case 'rekam-agenda':
         return <RecordAgendaView />;
       case 'kelola-user':

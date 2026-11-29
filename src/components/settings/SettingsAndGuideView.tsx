@@ -34,6 +34,8 @@ const TEST_CHECKLIST = [
   'Masuk sebagai Admin -> buka Kelola Data Driver -> tambah/edit driver baru.',
   'Buka Cetak Lembar & PDF -> periksa Kop Surat Kanwil DJPb Lampung, paginasi 20 baris, blok tanda tangan -> klik Ekspor PDF.',
   'Ubah tema Dark Mode & Light Mode di pojok kanan atas dan uji instalasi PWA ke layar utama HP.',
+  'Masuk sebagai Pengelola Keuangan -> pastikan hanya menu Dashboard, Kalender & Ketersediaan, Analitik Beban Waktu, dan Pengelolaan Keuangan yang tampil -> rekam Rencana & Realisasi Belanja Triwulanan.',
+  'Masuk sebagai Pegawai -> buka menu ATK & Rumah Dinas -> ajukan permintaan ATK dan permohonan Rumah Dinas -> masuk sebagai Pengelola Aset (kewenangan ATK/Rumah Dinas/Semua) untuk memproses serah terima & periksa pengurangan stok otomatis.',
 ];
 
 export const SettingsAndGuideView: React.FC = () => {
@@ -77,6 +79,9 @@ export const SettingsAndGuideView: React.FC = () => {
   const [kopTitle, setKopTitle] = useState(data.settings.kopSignatoryTitle);
   const [kopName, setKopName] = useState(data.settings.kopSignatoryName);
   const [kopNip, setKopNip] = useState(data.settings.kopSignatoryNip);
+  const [secondarySpreadsheetId, setSecondarySpreadsheetId] = useState(
+    data.settings.secondarySpreadsheetId || ''
+  );
 
   useEffect(() => {
     setWaName(data.settings.waAdminName);
@@ -85,6 +90,7 @@ export const SettingsAndGuideView: React.FC = () => {
     setKopTitle(data.settings.kopSignatoryTitle);
     setKopName(data.settings.kopSignatoryName);
     setKopNip(data.settings.kopSignatoryNip);
+    setSecondarySpreadsheetId(data.settings.secondarySpreadsheetId || '');
   }, [data.settings]);
 
   useEffect(() => {
@@ -235,6 +241,7 @@ export const SettingsAndGuideView: React.FC = () => {
       kopSignatoryTitle: kopTitle.trim(),
       kopSignatoryName: kopName.trim(),
       kopSignatoryNip: kopNip.trim(),
+      secondarySpreadsheetId: secondarySpreadsheetId.trim(),
     });
   };
 
@@ -642,6 +649,22 @@ export const SettingsAndGuideView: React.FC = () => {
               </div>
             </div>
 
+            <div className="rounded-xl border border-[#E5EAF1] bg-[#F8FAFC] p-3.5 dark:border-slate-800 dark:bg-slate-800/40">
+              <label className="mb-1 block font-semibold text-[#092653] dark:text-white">
+                ID atau URL Spreadsheet Kedua — Keuangan, ATK &amp; Rumah Dinas (Opsi A · Opsional)
+              </label>
+              <input
+                type="text"
+                value={secondarySpreadsheetId}
+                onChange={(e) => setSecondarySpreadsheetId(e.target.value)}
+                placeholder="Tempel URL lengkap Google Sheets ke-2 atau Spreadsheet ID-nya..."
+                className="h-9 w-full rounded-xl border border-[#E5EAF1] bg-white px-3 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-900"
+              />
+              <p className="mt-1.5 text-[11px] text-[#64748B] dark:text-slate-400">
+                Melalui 1 Web App GAS yang sama, 6 tab Keuangan, ATK, dan Rumah Dinas otomatis disimpan terpisah ke Spreadsheet ke-2 saat kolom ini diisi. Jika dikosongkan, sistem menyimpannya ke Spreadsheet utama.
+              </p>
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E5EAF1] pt-4 dark:border-slate-800">
               <button
                 type="button"
@@ -846,7 +869,10 @@ export const SettingsAndGuideView: React.FC = () => {
                 Hapus isi bawaan pada editor <code>Code.gs</code>, lalu salin seluruh isi berkas <code>gas/Code.gs</code> dari proyek ini ke dalam editor Apps Script dan simpan (Ctrl+S).
               </li>
               <li>
-                Pilih fungsi <code>inisiasiDatabaseLengkap</code> di toolbar atas Apps Script, lalu klik <strong>Jalankan (Run)</strong> dan berikan izin akses Google Sheets & Google Drive. Sistem otomatis membuat 15 tab sheet beserta header & data awal.
+                Pilih fungsi <code>inisiasiDatabaseLengkap</code> di toolbar atas Apps Script, lalu klik <strong>Jalankan (Run)</strong> dan berikan izin akses Google Sheets &amp; Google Drive. Sistem otomatis menyiapkan 16 tab inti di Spreadsheet utama (atau sekaligus 6 tab Keuangan, ATK &amp; Rumah Dinas pada Spreadsheet ke-2 bila ID-nya sudah diisi).
+              </li>
+              <li>
+                <strong>(Opsional · Arsitektur 2 Spreadsheet Opsi A):</strong> Buat 1 Google Spreadsheet kedua untuk menampung data <em>Pengelolaan Keuangan, ATK &amp; Rumah Dinas</em>, salin URL/ID-nya, lalu tempel pada kolom <strong>Spreadsheet Kedua</strong> di tab <strong>Konfigurasi Admin</strong> (atau langsung di konstanta <code>SECONDARY_SPREADSHEET_ID</code> pada <code>Code.gs</code>) — tidak perlu membuat Web App GAS kedua.
               </li>
               <li>
                 Klik tombol biru <strong>Terapkan (Deploy) → Deployment Baru</strong>, pilih jenis <strong>Aplikasi Web (Web App)</strong>, set <em>Jalankan sebagai: Saya</em> dan <em>Yang memiliki akses: Siapa saja (Anyone)</em>, lalu klik <strong>Terapkan</strong>.

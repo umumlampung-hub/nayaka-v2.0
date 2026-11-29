@@ -3,8 +3,13 @@ import {
   Agenda,
   AppNotification,
   AppSettings,
+  AtkItem,
+  AtkRequest,
+  AtkRequestLine,
   AuditLogEntry,
   AvailabilityEntry,
+  BudgetPlan,
+  BudgetRealization,
   Category,
   Driver,
   Equipment,
@@ -12,6 +17,9 @@ import {
   Handover,
   Loan,
   MaintenanceRecord,
+  OfficialResidence,
+  QuarterNumber,
+  ResidenceRequest,
   Unit,
   User,
   Vehicle,
@@ -53,6 +61,12 @@ export type StoreName =
   | 'fuelLogs'
   | 'actionItems'
   | 'availabilities'
+  | 'budgetPlans'
+  | 'budgetRealizations'
+  | 'atkItems'
+  | 'atkRequests'
+  | 'officialResidences'
+  | 'residenceRequests'
   | 'notifications'
   | 'auditLogs'
   | 'settings';
@@ -75,6 +89,12 @@ export const STORE_TO_SHEET: Record<StoreName, string> = {
   fuelLogs: 'FuelLogs',
   actionItems: 'ActionItems',
   availabilities: 'Availabilities',
+  budgetPlans: 'BudgetPlans',
+  budgetRealizations: 'BudgetRealizations',
+  atkItems: 'AtkItems',
+  atkRequests: 'AtkRequests',
+  officialResidences: 'OfficialResidences',
+  residenceRequests: 'ResidenceRequests',
   notifications: 'Notifications',
   auditLogs: 'AuditLog',
   settings: 'Settings',
@@ -94,6 +114,12 @@ export const SHEET_TO_STORE: Record<string, EntityStoreName> = {
   FuelLogs: 'fuelLogs',
   ActionItems: 'actionItems',
   Availabilities: 'availabilities',
+  BudgetPlans: 'budgetPlans',
+  BudgetRealizations: 'budgetRealizations',
+  AtkItems: 'atkItems',
+  AtkRequests: 'atkRequests',
+  OfficialResidences: 'officialResidences',
+  ResidenceRequests: 'residenceRequests',
   Notifications: 'notifications',
   AuditLog: 'auditLogs',
 };
@@ -422,6 +448,140 @@ function normalizeAuditLog(raw: Partial<AuditLogEntry> & Record<string, unknown>
   };
 }
 
+function normalizeBudgetPlan(raw: Partial<BudgetPlan> & Record<string, unknown>): BudgetPlan {
+  return {
+    id: asString(raw.id),
+    tahunAnggaran: asNumber(raw.tahunAnggaran, new Date().getFullYear()),
+    unitId: asString(raw.unitId, 'unit-umum') || 'unit-umum',
+    kodeAkun: asString(raw.kodeAkun),
+    namaProgram: asString(raw.namaProgram, 'Program Anggaran'),
+    paguTotal: asNumber(raw.paguTotal, 0),
+    rencanaQ1: asNumber(raw.rencanaQ1, 0),
+    rencanaQ2: asNumber(raw.rencanaQ2, 0),
+    rencanaQ3: asNumber(raw.rencanaQ3, 0),
+    rencanaQ4: asNumber(raw.rencanaQ4, 0),
+    catatan: asString(raw.catatan),
+    updatedBy: asString(raw.updatedBy),
+    updatedAt: asString(raw.updatedAt, new Date().toISOString()),
+  };
+}
+
+function normalizeBudgetRealization(
+  raw: Partial<BudgetRealization> & Record<string, unknown>
+): BudgetRealization {
+  const qRaw = asNumber(raw.triwulan, 1);
+  const triwulan = (qRaw >= 1 && qRaw <= 4 ? qRaw : 1) as QuarterNumber;
+  return {
+    id: asString(raw.id),
+    tahunAnggaran: asNumber(raw.tahunAnggaran, new Date().getFullYear()),
+    unitId: asString(raw.unitId, 'unit-umum') || 'unit-umum',
+    planId: asOptionalString(raw.planId),
+    triwulan,
+    tanggal: normalizeDateStr(raw.tanggal),
+    nomorDokumen: asString(raw.nomorDokumen),
+    nominal: asNumber(raw.nominal, 0),
+    uraian: asString(raw.uraian),
+    dicatatOleh: asString(raw.dicatatOleh),
+    createdAt: asString(raw.createdAt, new Date().toISOString()),
+  };
+}
+
+function normalizeAtkItem(raw: Partial<AtkItem> & Record<string, unknown>): AtkItem {
+  return {
+    id: asString(raw.id),
+    kode: asString(raw.kode),
+    nama: asString(raw.nama),
+    kategori: (asString(raw.kategori, 'LAINNYA') || 'LAINNYA') as AtkItem['kategori'],
+    satuan: asString(raw.satuan, 'Pcs') || 'Pcs',
+    stokTersedia: asNumber(raw.stokTersedia, 0),
+    stokMinimum: asNumber(raw.stokMinimum, 0),
+    keterangan: asString(raw.keterangan),
+    updatedAt: asString(raw.updatedAt, new Date().toISOString()),
+  };
+}
+
+function parseAtkRequestLines(val: unknown): AtkRequestLine[] {
+  let arr: unknown[] = [];
+  if (Array.isArray(val)) {
+    arr = val;
+  } else if (typeof val === 'string' && val.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(val.trim());
+      if (Array.isArray(parsed)) arr = parsed;
+    } catch {
+      arr = [];
+    }
+  }
+  return arr
+    .filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === 'object')
+    .map((entry) => ({
+      itemId: asString(entry.itemId),
+      namaBarang: asString(entry.namaBarang),
+      satuan: asString(entry.satuan, 'Pcs'),
+      jumlahDiminta: asNumber(entry.jumlahDiminta, 0),
+      jumlahDisetujui: asOptionalNumber(entry.jumlahDisetujui),
+    }))
+    .filter((line) => line.itemId || line.namaBarang);
+}
+
+function normalizeAtkRequest(raw: Partial<AtkRequest> & Record<string, unknown>): AtkRequest {
+  return {
+    id: asString(raw.id),
+    pemohonId: asString(raw.pemohonId),
+    unitId: asString(raw.unitId, 'unit-umum') || 'unit-umum',
+    tanggal: normalizeDateStr(raw.tanggal),
+    items: parseAtkRequestLines(raw.items),
+    keperluan: asString(raw.keperluan),
+    status: (asString(raw.status, 'MENUNGGU') || 'MENUNGGU') as AtkRequest['status'],
+    catatanApproval: asOptionalString(raw.catatanApproval),
+    approvedBy: asOptionalString(raw.approvedBy),
+    diserahkanOleh: asOptionalString(raw.diserahkanOleh),
+    waktuSerah: asOptionalString(raw.waktuSerah),
+    createdAt: asString(raw.createdAt, new Date().toISOString()),
+    updatedAt: asString(raw.updatedAt, new Date().toISOString()),
+  };
+}
+
+function normalizeOfficialResidence(
+  raw: Partial<OfficialResidence> & Record<string, unknown>
+): OfficialResidence {
+  return {
+    id: asString(raw.id),
+    kode: asString(raw.kode),
+    namaUnit: asString(raw.namaUnit),
+    alamat: asString(raw.alamat),
+    golongan: (asString(raw.golongan, 'GOL_II') || 'GOL_II') as OfficialResidence['golongan'],
+    kapasitasKamar: asNumber(raw.kapasitasKamar, 2),
+    kondisi: (asString(raw.kondisi, 'BAIK') || 'BAIK') as OfficialResidence['kondisi'],
+    status: (asString(raw.status, 'TERSEDIA') || 'TERSEDIA') as OfficialResidence['status'],
+    penghuniUserId: asOptionalString(raw.penghuniUserId),
+    penghuniNama: asOptionalString(raw.penghuniNama),
+    tanggalMulaiHuni: normalizeDateStr(raw.tanggalMulaiHuni) || undefined,
+    catatan: asString(raw.catatan),
+    updatedAt: asString(raw.updatedAt, new Date().toISOString()),
+  };
+}
+
+function normalizeResidenceRequest(
+  raw: Partial<ResidenceRequest> & Record<string, unknown>
+): ResidenceRequest {
+  return {
+    id: asString(raw.id),
+    jenis: (asString(raw.jenis, 'PENEMPATAN') || 'PENEMPATAN') as ResidenceRequest['jenis'],
+    residenceId: asOptionalString(raw.residenceId),
+    pemohonId: asString(raw.pemohonId),
+    unitId: asString(raw.unitId, 'unit-umum') || 'unit-umum',
+    tanggalPengajuan: normalizeDateStr(raw.tanggalPengajuan),
+    alasanAtauKeluhan: asString(raw.alasanAtauKeluhan),
+    estimasiBiaya: asOptionalNumber(raw.estimasiBiaya),
+    status: (asString(raw.status, 'MENUNGGU') || 'MENUNGGU') as ResidenceRequest['status'],
+    catatanApproval: asOptionalString(raw.catatanApproval),
+    approvedBy: asOptionalString(raw.approvedBy),
+    createdAt: asString(raw.createdAt, new Date().toISOString()),
+    updatedAt: asString(raw.updatedAt, new Date().toISOString()),
+  };
+}
+
 function normalizeRemoteRows(store: EntityStoreName, rows: unknown[]): unknown[] {
   const objs = rows.filter((r): r is Record<string, unknown> => !!r && typeof r === 'object');
   switch (store) {
@@ -451,6 +611,18 @@ function normalizeRemoteRows(store: EntityStoreName, rows: unknown[]): unknown[]
       return objs.map((r) => normalizeActionItem(r)).filter((ai) => !!ai.id);
     case 'availabilities':
       return objs.map((r) => normalizeAvailability(r)).filter((av) => !!av.id);
+    case 'budgetPlans':
+      return objs.map((r) => normalizeBudgetPlan(r)).filter((bp) => !!bp.id);
+    case 'budgetRealizations':
+      return objs.map((r) => normalizeBudgetRealization(r)).filter((br) => !!br.id);
+    case 'atkItems':
+      return objs.map((r) => normalizeAtkItem(r)).filter((it) => !!it.id);
+    case 'atkRequests':
+      return objs.map((r) => normalizeAtkRequest(r)).filter((req) => !!req.id);
+    case 'officialResidences':
+      return objs.map((r) => normalizeOfficialResidence(r)).filter((res) => !!res.id);
+    case 'residenceRequests':
+      return objs.map((r) => normalizeResidenceRequest(r)).filter((req) => !!req.id);
     case 'notifications':
       return objs.map((r) => normalizeNotification(r)).filter((n) => !!n.id);
     case 'auditLogs':
@@ -461,6 +633,7 @@ function normalizeRemoteRows(store: EntityStoreName, rows: unknown[]): unknown[]
 export function createDefaultSettings(): AppSettings {
   return {
     gasWebAppUrl: '',
+    secondarySpreadsheetId: '',
     waAdminName: 'Dimas Pratama (Admin TURT)',
     waAdminPhone: '6281270001234',
     meetingRooms: [
@@ -491,6 +664,12 @@ export function createEmptySnapshot(): NayakaSnapshot {
     fuelLogs: [],
     actionItems: [],
     availabilities: [],
+    budgetPlans: [],
+    budgetRealizations: [],
+    atkItems: [],
+    atkRequests: [],
+    officialResidences: [],
+    residenceRequests: [],
     notifications: [],
     auditLogs: [],
     settings: createDefaultSettings(),
@@ -503,6 +682,9 @@ function sortSnapshotCollections(snap: NayakaSnapshot): NayakaSnapshot {
     fuelLogs: [...snap.fuelLogs].sort((a, b) => `${b.tanggal}T${b.jam}`.localeCompare(`${a.tanggal}T${a.jam}`)),
     actionItems: [...snap.actionItems].sort((a, b) => a.tenggat.localeCompare(b.tenggat)),
     availabilities: [...snap.availabilities].sort((a, b) => b.tanggalMulai.localeCompare(a.tanggalMulai)),
+    budgetRealizations: [...snap.budgetRealizations].sort((a, b) => b.tanggal.localeCompare(a.tanggal)),
+    atkRequests: [...snap.atkRequests].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    residenceRequests: [...snap.residenceRequests].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
     notifications: [...snap.notifications].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
     auditLogs: [...snap.auditLogs].sort((a, b) => b.timestamp.localeCompare(a.timestamp)),
   };
@@ -528,6 +710,12 @@ export function normalizeRemoteSnapshot(
     ['fuelLogs', 'FuelLogs'],
     ['actionItems', 'ActionItems'],
     ['availabilities', 'Availabilities'],
+    ['budgetPlans', 'BudgetPlans'],
+    ['budgetRealizations', 'BudgetRealizations'],
+    ['atkItems', 'AtkItems'],
+    ['atkRequests', 'AtkRequests'],
+    ['officialResidences', 'OfficialResidences'],
+    ['residenceRequests', 'ResidenceRequests'],
     ['notifications', 'Notifications'],
     ['auditLogs', 'AuditLog'],
   ];
@@ -550,6 +738,9 @@ export function normalizeRemoteSnapshot(
       const obj = row as Record<string, unknown>;
       const k = asString(obj.key);
       const v = obj.value;
+      if (k === 'secondarySpreadsheetId' && typeof v === 'string') {
+        baseSettings.secondarySpreadsheetId = v.trim();
+      }
       if (k === 'waAdminName' && typeof v === 'string' && v.trim()) baseSettings.waAdminName = v.trim();
       if (k === 'waAdminPhone' && typeof v === 'string' && v.trim()) baseSettings.waAdminPhone = v.trim();
       if (k === 'kopSignatoryTitle' && typeof v === 'string' && v.trim()) baseSettings.kopSignatoryTitle = v.trim();
@@ -595,6 +786,12 @@ export function applyOperationsToSnapshot(
     fuelLogs: [...snapshot.fuelLogs],
     actionItems: [...snapshot.actionItems],
     availabilities: [...snapshot.availabilities],
+    budgetPlans: [...snapshot.budgetPlans],
+    budgetRealizations: [...snapshot.budgetRealizations],
+    atkItems: [...snapshot.atkItems],
+    atkRequests: [...snapshot.atkRequests],
+    officialResidences: [...snapshot.officialResidences],
+    residenceRequests: [...snapshot.residenceRequests],
     notifications: [...snapshot.notifications],
     auditLogs: [...snapshot.auditLogs],
     settings: { ...snapshot.settings, gasWebAppUrl: '' },
@@ -604,6 +801,7 @@ export function applyOperationsToSnapshot(
     if (op.sheet === 'Settings' && op.type === 'upsert' && op.record) {
       const k = asString(op.record.key);
       const v = op.record.value;
+      if (k === 'secondarySpreadsheetId' && typeof v === 'string') next.settings.secondarySpreadsheetId = v.trim();
       if (k === 'waAdminName' && typeof v === 'string') next.settings.waAdminName = v;
       if (k === 'waAdminPhone' && typeof v === 'string') next.settings.waAdminPhone = v;
       if (k === 'kopSignatoryTitle' && typeof v === 'string') next.settings.kopSignatoryTitle = v;
@@ -638,6 +836,7 @@ export function applyOperationsToSnapshot(
 
 export function buildSettingsOperations(settings: AppSettings): SnapshotOperation[] {
   const entries: Array<{ key: string; value: unknown }> = [
+    { key: 'secondarySpreadsheetId', value: settings.secondarySpreadsheetId || '' },
     { key: 'waAdminName', value: settings.waAdminName },
     { key: 'waAdminPhone', value: settings.waAdminPhone },
     { key: 'meetingRooms', value: settings.meetingRooms },

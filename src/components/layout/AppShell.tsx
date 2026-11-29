@@ -13,11 +13,13 @@ import {
   FileText,
   Home,
   KeyRound,
+  Landmark,
   LayoutDashboard,
   LogIn,
   LogOut,
   Menu,
   Moon,
+  PackageCheck,
   PackagePlus,
   RefreshCw,
   Search,
@@ -31,6 +33,8 @@ import { useNayaka } from '../../context/NayakaContext';
 import { MenuViewId, ROLE_LABELS } from '../../types/nayaka';
 import {
   canAccessMenu,
+  canManageAtk,
+  canManageResidence,
   isAgendaInUnitScope,
   isAdmin,
   isGuest,
@@ -105,6 +109,15 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
     }
     return true;
   }).length;
+  const pendingAtkRumdinCount =
+    (canManageAtk(currentUser)
+      ? data.atkRequests.filter((r) => r.status === 'MENUNGGU' || r.status === 'DISETUJUI').length
+      : 0) +
+    (canManageResidence(currentUser)
+      ? data.residenceRequests.filter(
+          (r) => r.status === 'MENUNGGU' || r.status === 'DISETUJUI' || r.status === 'PROSES'
+        ).length
+      : 0);
 
   const navItems: NavItem[] = useMemo(
     () => [
@@ -118,7 +131,20 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       },
       { id: 'kalender', label: 'Kalender & Ketersediaan', icon: CalendarDays, visible: canAccessMenu(currentUser, 'kalender') },
       { id: 'analitik', label: 'Analitik Beban Waktu', icon: BarChart3, visible: canAccessMenu(currentUser, 'analitik') },
+      {
+        id: 'pengelolaan-keuangan',
+        label: 'Pengelolaan Keuangan',
+        icon: Landmark,
+        visible: canAccessMenu(currentUser, 'pengelolaan-keuangan'),
+      },
       { id: 'peminjaman', label: 'Peminjaman Mobil & Alat', icon: Car, visible: canAccessMenu(currentUser, 'peminjaman') },
+      {
+        id: 'atk-rumah-dinas',
+        label: 'ATK & Rumah Dinas',
+        icon: PackageCheck,
+        visible: canAccessMenu(currentUser, 'atk-rumah-dinas'),
+        badge: pendingAtkRumdinCount > 0 ? pendingAtkRumdinCount : undefined,
+      },
       {
         id: 'rekam-agenda',
         label: 'Rekam Agenda',
@@ -154,7 +180,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       },
       { id: 'pengaturan', label: 'Pengaturan & Panduan', icon: Settings, visible: canAccessMenu(currentUser, 'pengaturan') },
     ],
-    [currentUser, pendingUsersCount, pendingLeaderProposalsCount, unreadNotificationsCount]
+    [currentUser, pendingAtkRumdinCount, pendingLeaderProposalsCount, pendingUsersCount, unreadNotificationsCount]
   );
 
   const visibleNavItems = navItems.filter((n) => n.visible);
@@ -555,7 +581,11 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
             const mobileTabs = [
               { id: 'dashboard' as MenuViewId, label: 'Beranda', icon: Home },
               { id: 'kalender' as MenuViewId, label: 'Kalender', icon: CalendarDays },
-              { id: 'peminjaman' as MenuViewId, label: 'Pinjam', icon: Car },
+              ...(canAccessMenu(currentUser, 'peminjaman')
+                ? [{ id: 'peminjaman' as MenuViewId, label: 'Pinjam', icon: Car }]
+                : canAccessMenu(currentUser, 'pengelolaan-keuangan')
+                ? [{ id: 'pengelolaan-keuangan' as MenuViewId, label: 'Keuangan', icon: Landmark }]
+                : []),
               { id: 'notifikasi' as MenuViewId, label: 'Notif', icon: Bell, badge: unreadNotificationsCount },
             ].filter((tab) => canAccessMenu(currentUser, tab.id));
             const colsClass =

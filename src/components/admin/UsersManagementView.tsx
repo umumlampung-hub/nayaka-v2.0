@@ -14,7 +14,14 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useNayaka } from '../../context/NayakaContext';
-import { AssetAuthority, ROLE_LABELS, User, UserRole, UserStatus } from '../../types/nayaka';
+import {
+  ASSET_AUTHORITY_LABELS,
+  AssetAuthority,
+  ROLE_LABELS,
+  User,
+  UserRole,
+  UserStatus,
+} from '../../types/nayaka';
 import { isAdmin } from '../../utils/rbac';
 import { ModalShell } from '../common/ModalShell';
 import { paginateItems, TablePagination } from '../common/TablePagination';
@@ -301,9 +308,13 @@ export const UsersManagementView: React.FC = () => {
                       <div className="flex flex-wrap items-center gap-2 text-xs">
                         <select
                           value={chosenRole}
-                          onChange={(e) =>
-                            setPendingRoleMap((p) => ({ ...p, [u.id]: e.target.value as UserRole }))
-                          }
+                          onChange={(e) => {
+                            const nextRole = e.target.value as UserRole;
+                            setPendingRoleMap((p) => ({ ...p, [u.id]: nextRole }));
+                            if (nextRole === 'PENGELOLA_ASET' && chosenAuth === 'NONE') {
+                              setPendingAuthMap((p) => ({ ...p, [u.id]: 'SEMUA' }));
+                            }
+                          }}
                           className="h-9 rounded-lg border border-[#E5EAF1] px-2.5 dark:border-slate-700 dark:bg-slate-800"
                         >
                           {Object.entries(ROLE_LABELS)
@@ -317,7 +328,7 @@ export const UsersManagementView: React.FC = () => {
 
                         {chosenRole === 'PENGELOLA_ASET' && (
                           <select
-                            value={chosenAuth}
+                            value={chosenAuth === 'NONE' ? 'SEMUA' : chosenAuth}
                             onChange={(e) =>
                               setPendingAuthMap((p) => ({
                                 ...p,
@@ -326,9 +337,13 @@ export const UsersManagementView: React.FC = () => {
                             }
                             className="h-9 rounded-lg border border-[#E5EAF1] px-2.5 dark:border-slate-700 dark:bg-slate-800"
                           >
-                            <option value="KENDARAAN">Kewenangan Kendaraan</option>
-                            <option value="PERALATAN">Kewenangan Peralatan</option>
-                            <option value="KEDUANYA">Kendaraan & Peralatan</option>
+                            {Object.entries(ASSET_AUTHORITY_LABELS)
+                              .filter(([k]) => k !== 'NONE')
+                              .map(([k, label]) => (
+                                <option key={k} value={k}>
+                                  {label}
+                                </option>
+                              ))}
                           </select>
                         )}
 
@@ -480,7 +495,12 @@ export const UsersManagementView: React.FC = () => {
                               const nextRole = e.target.value as UserRole;
                               updateUserAdmin(u.id, {
                                 role: nextRole,
-                                kewenanganAset: nextRole === 'PENGELOLA_ASET' ? u.kewenanganAset : 'NONE',
+                                kewenanganAset:
+                                  nextRole === 'PENGELOLA_ASET'
+                                    ? u.kewenanganAset === 'NONE'
+                                      ? 'SEMUA'
+                                      : u.kewenanganAset
+                                    : 'NONE',
                               });
                             }}
                             className="h-8 rounded-lg border border-[#E5EAF1] bg-white px-2 text-xs disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800"
@@ -497,15 +517,19 @@ export const UsersManagementView: React.FC = () => {
                         <td className="py-3 pr-3">
                           {u.role === 'PENGELOLA_ASET' ? (
                             <select
-                              value={u.kewenanganAset}
+                              value={u.kewenanganAset === 'NONE' ? 'SEMUA' : u.kewenanganAset}
                               onChange={(e) =>
                                 updateUserAdmin(u.id, { kewenanganAset: e.target.value as AssetAuthority })
                               }
                               className="h-8 rounded-lg border border-[#E5EAF1] bg-white px-2 text-xs dark:border-slate-700 dark:bg-slate-800"
                             >
-                              <option value="KENDARAAN">Kendaraan Saja</option>
-                              <option value="PERALATAN">Peralatan Saja</option>
-                              <option value="KEDUANYA">Kendaraan & Peralatan</option>
+                              {Object.entries(ASSET_AUTHORITY_LABELS)
+                                .filter(([k]) => k !== 'NONE')
+                                .map(([k, label]) => (
+                                  <option key={k} value={k}>
+                                    {label}
+                                  </option>
+                                ))}
                             </select>
                           ) : (
                             <span className="text-slate-400">-</span>
@@ -753,7 +777,7 @@ export const UsersManagementView: React.FC = () => {
                     const nextRole = e.target.value as UserRole;
                     setFormRole(nextRole);
                     if (nextRole === 'PENGELOLA_ASET' && formAuth === 'NONE') {
-                      setFormAuth('KEDUANYA');
+                      setFormAuth('SEMUA');
                     }
                   }}
                   className="h-10 w-full rounded-xl border border-[#E5EAF1] bg-white px-3 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800"
@@ -772,13 +796,17 @@ export const UsersManagementView: React.FC = () => {
                 <div>
                   <label className="mb-1 block font-medium">Kewenangan Aset *</label>
                   <select
-                    value={formAuth}
+                    value={formAuth === 'NONE' ? 'SEMUA' : formAuth}
                     onChange={(e) => setFormAuth(e.target.value as AssetAuthority)}
                     className="h-10 w-full rounded-xl border border-[#E5EAF1] bg-white px-3 dark:border-slate-700 dark:bg-slate-800"
                   >
-                    <option value="KENDARAAN">Kendaraan Saja</option>
-                    <option value="PERALATAN">Peralatan Saja</option>
-                    <option value="KEDUANYA">Kendaraan &amp; Peralatan</option>
+                    {Object.entries(ASSET_AUTHORITY_LABELS)
+                      .filter(([k]) => k !== 'NONE')
+                      .map(([k, label]) => (
+                        <option key={k} value={k}>
+                          {label}
+                        </option>
+                      ))}
                   </select>
                 </div>
               )}

@@ -3,14 +3,34 @@
  * Kantor Wilayah Direktorat Jenderal Perbendaharaan Provinsi Lampung
  * Zona Waktu Standar: WIB (Asia/Jakarta)
  *
+ * Arsitektur Database 2 File Spreadsheet (Opsi A — 1 Web App GAS Terpadu):
+ * - Spreadsheet 1 (Utama / ActiveSpreadsheet): 16 tab operasional inti (Users, Units, Agendas, Vehicles, Loans, dll.)
+ * - Spreadsheet 2 (Sekunder): 6 tab Keuangan, ATK & Rumah Dinas (BudgetPlans, BudgetRealizations, AtkItems, AtkRequests, OfficialResidences, ResidenceRequests)
+ *
  * Cara pakai:
- * 1. Buka Google Spreadsheet baru -> Ekstensi -> Apps Script
- * 2. Salin seluruh kode ini ke Code.gs
- * 3. Jalankan fungsi inisiasiDatabaseLengkap() sekali untuk membuat 15 tab & data awal
- * 4. Deploy -> Terapkan baru -> Aplikasi Web (Akses: Siapa saja) -> Salin URL ke menu Pengaturan NAYAKA
+ * 1. Buat Spreadsheet 1 (Database NAYAKA Utama) -> Ekstensi -> Apps Script -> tempel kode ini ke Code.gs.
+ * 2. (Opsional untuk pisah ke 2 file) Buat Spreadsheet 2 (Database Keuangan, ATK & Rumah Dinas), salin ID/URL-nya,
+ *    lalu isi variabel SECONDARY_SPREADSHEET_ID di bawah ATAU tempelkan langsung dari menu Pengaturan & Panduan NAYAKA.
+ *    (Jika belum diisi, data tetap otomatis disimpan ke Spreadsheet 1 sebagai cadangan aman).
+ * 3. Jalankan fungsi inisiasiDatabaseLengkap() sekali untuk membuat seluruh tab & header di kedua spreadsheet.
+ * 4. Deploy -> Terapkan baru / Kelola deployment -> Aplikasi Web (Jalankan sebagai: Saya, Akses: Siapa saja / Anyone).
  */
 
 var DRIVE_FOLDER_NAME = 'NAYAKA_Lampung_Storage';
+
+// Tempel ID Spreadsheet Kedua di sini (atau cukup atur melalui menu Pengaturan & Panduan di NAYAKA)
+var SECONDARY_SPREADSHEET_ID = '';
+var SECONDARY_PROP_KEY = 'NAYAKA_SECONDARY_SPREADSHEET_ID';
+var _cachedSecondarySpreadsheet = null;
+
+var SECONDARY_SHEETS = {
+  BudgetPlans: true,
+  BudgetRealizations: true,
+  AtkItems: true,
+  AtkRequests: true,
+  OfficialResidences: true,
+  ResidenceRequests: true
+};
 
 var SHEET_SCHEMAS = {
   Users: ['id', 'username', 'nama', 'email', 'passwordHash', 'salt', 'role', 'unitId', 'kewenanganAset', 'jabatan', 'noHp', 'fotoUrl', 'status', 'resetCode', 'createdAt'],
@@ -26,16 +46,64 @@ var SHEET_SCHEMAS = {
   FuelLogs: ['id', 'vehicleId', 'tanggal', 'jam', 'odometerKm', 'jenisBbm', 'liter', 'nominalBiaya', 'spbu', 'driverId', 'catatan', 'buktiFotoUrl', 'dicatatOlehId', 'dicatatOlehNama', 'createdAt'],
   ActionItems: ['id', 'agendaId', 'judulTugas', 'picUserId', 'picNama', 'unitId', 'tenggat', 'status', 'catatan', 'createdBy', 'createdAt', 'updatedAt'],
   Availabilities: ['id', 'subjekTipe', 'userId', 'driverId', 'subjekNama', 'unitId', 'jabatan', 'jenis', 'tanggalMulai', 'tanggalSelesai', 'sepanjangHari', 'waktuMulai', 'waktuSelesai', 'tujuanAtauKeterangan', 'nomorSuratTugas', 'penggantiNama', 'status', 'catatanApproval', 'approvedBy', 'createdBy', 'createdAt', 'updatedAt'],
+  BudgetPlans: ['id', 'tahunAnggaran', 'unitId', 'kodeAkun', 'namaProgram', 'paguTotal', 'rencanaQ1', 'rencanaQ2', 'rencanaQ3', 'rencanaQ4', 'catatan', 'updatedBy', 'updatedAt'],
+  BudgetRealizations: ['id', 'tahunAnggaran', 'unitId', 'planId', 'triwulan', 'tanggal', 'nomorDokumen', 'nominal', 'uraian', 'dicatatOleh', 'createdAt'],
+  AtkItems: ['id', 'kode', 'nama', 'kategori', 'satuan', 'stokTersedia', 'stokMinimum', 'keterangan', 'updatedAt'],
+  AtkRequests: ['id', 'pemohonId', 'unitId', 'tanggal', 'items', 'keperluan', 'status', 'catatanApproval', 'approvedBy', 'diserahkanOleh', 'waktuSerah', 'createdAt', 'updatedAt'],
+  OfficialResidences: ['id', 'kode', 'namaUnit', 'alamat', 'golongan', 'kapasitasKamar', 'kondisi', 'status', 'penghuniUserId', 'penghuniNama', 'tanggalMulaiHuni', 'catatan', 'updatedAt'],
+  ResidenceRequests: ['id', 'jenis', 'residenceId', 'pemohonId', 'unitId', 'tanggalPengajuan', 'alasanAtauKeluhan', 'estimasiBiaya', 'status', 'catatanApproval', 'approvedBy', 'createdAt', 'updatedAt'],
   Notifications: ['id', 'targetUserId', 'targetRole', 'judul', 'pesan', 'tipe', 'targetTab', 'targetRecordId', 'isRead', 'createdAt'],
   AuditLog: ['id', 'timestamp', 'userId', 'userNama', 'role', 'aksi', 'entitas', 'recordId', 'alasan', 'detailPerubahan'],
   Settings: ['key', 'value']
 };
 
+function extractSpreadsheetId(rawInput) {
+  var raw = String(rawInput || '').trim();
+  if (!raw) return '';
+  var match = raw.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  if (match && match[1]) return match[1];
+  return raw;
+}
+
+function resolveSecondarySpreadsheetId() {
+  var propId = '';
+  try {
+    propId = PropertiesService.getScriptProperties().getProperty(SECONDARY_PROP_KEY) || '';
+  } catch (e) {}
+  var effective = extractSpreadsheetId(propId || SECONDARY_SPREADSHEET_ID);
+  var primaryId = '';
+  try {
+    primaryId = SpreadsheetApp.getActiveSpreadsheet().getId();
+  } catch (e) {}
+  if (!effective || effective === primaryId) return '';
+  return effective;
+}
+
+function getTargetSpreadsheet(sheetName) {
+  var primary = SpreadsheetApp.getActiveSpreadsheet();
+  if (!SECONDARY_SHEETS[sheetName]) {
+    return primary;
+  }
+  var secId = resolveSecondarySpreadsheetId();
+  if (!secId) {
+    return primary;
+  }
+  if (_cachedSecondarySpreadsheet && _cachedSecondarySpreadsheet.getId() === secId) {
+    return _cachedSecondarySpreadsheet;
+  }
+  try {
+    _cachedSecondarySpreadsheet = SpreadsheetApp.openById(secId);
+    return _cachedSecondarySpreadsheet;
+  } catch (err) {
+    return primary;
+  }
+}
+
 /**
- * Mengambil sheet berdasarkan nama; otomatis membuat sheet & header jika belum ada (Auto-Provisioning).
+ * Mengambil sheet berdasarkan nama; otomatis membuat sheet & header pada Spreadsheet 1 atau 2 (Auto-Provisioning).
  */
 function getSheet(sheetName) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var ss = getTargetSpreadsheet(sheetName);
   var sheet = ss.getSheetByName(sheetName);
   var headers = SHEET_SCHEMAS[sheetName];
   if (!sheet) {
@@ -70,7 +138,22 @@ function getSheet(sheetName) {
 }
 
 /**
- * Menginisialisasi seluruh 15 tab database beserta header dan data awal (seed data).
+ * Menginisialisasi seluruh tab Spreadsheet 2 (Keuangan, ATK & Rumah Dinas) jika ID Spreadsheet 2 sudah dikonfigurasi.
+ */
+function inisiasiSpreadsheetKedua() {
+  var secId = resolveSecondarySpreadsheetId();
+  if (!secId) {
+    return { ok: false, message: 'SECONDARY_SPREADSHEET_ID belum diisi; tab dicadangkan di Spreadsheet 1.' };
+  }
+  var secNames = Object.keys(SECONDARY_SHEETS);
+  for (var i = 0; i < secNames.length; i++) {
+    getSheet(secNames[i]);
+  }
+  return { ok: true, message: '6 tab Spreadsheet Kedua berhasil diinisiasi.' };
+}
+
+/**
+ * Menginisialisasi seluruh 22 tab database (Spreadsheet 1 & 2) beserta header dan data awal.
  */
 function inisiasiDatabaseLengkap() {
   var names = Object.keys(SHEET_SCHEMAS);
@@ -111,7 +194,11 @@ function inisiasiDatabaseLengkap() {
     ]);
   }
 
-  return { ok: true, message: 'Inisiasi 15 sheet NAYAKA selesai.' };
+  return {
+    ok: true,
+    secondaryConfigured: Boolean(resolveSecondarySpreadsheetId()),
+    message: 'Inisiasi seluruh sheet NAYAKA (Spreadsheet 1 & 2) selesai.'
+  };
 }
 
 function sheetToObjects(sheetName) {
@@ -120,9 +207,18 @@ function sheetToObjects(sheetName) {
   if (data.length <= 1) return [];
   var headers = data[0];
   var tz = 'Asia/Jakarta';
-  var dateCols = { tanggal: true, tanggalMulai: true, tanggalSelesai: true, tenggat: true, lastServiceDate: true, stnkJatuhTempo: true };
+  var dateCols = {
+    tanggal: true,
+    tanggalMulai: true,
+    tanggalSelesai: true,
+    tenggat: true,
+    lastServiceDate: true,
+    stnkJatuhTempo: true,
+    tanggalMulaiHuni: true,
+    tanggalPengajuan: true
+  };
   var timeCols = { waktuMulai: true, waktuSelesai: true, jam: true };
-  var arrayCols = { pimpinanIds: true, equipmentIds: true };
+  var arrayCols = { pimpinanIds: true, equipmentIds: true, items: true };
   var rows = [];
   for (var r = 1; r < data.length; r++) {
     var obj = {};
@@ -153,6 +249,22 @@ function sheetToObjects(sheetName) {
 }
 
 function upsertRow(sheetName, record) {
+  if (sheetName === 'Settings' && record && record.key === 'secondarySpreadsheetId') {
+    var parsedSecId = extractSpreadsheetId(record.value);
+    try {
+      if (parsedSecId) {
+        PropertiesService.getScriptProperties().setProperty(SECONDARY_PROP_KEY, parsedSecId);
+      } else {
+        PropertiesService.getScriptProperties().deleteProperty(SECONDARY_PROP_KEY);
+      }
+      _cachedSecondarySpreadsheet = null;
+      if (parsedSecId) {
+        inisiasiSpreadsheetKedua();
+      }
+    } catch (e) {}
+    record = { key: 'secondarySpreadsheetId', value: parsedSecId };
+  }
+
   var sheet = getSheet(sheetName);
   var headers = SHEET_SCHEMAS[sheetName];
   if (!headers) throw new Error('Sheet tidak dikenal: ' + sheetName);
@@ -257,7 +369,12 @@ function doGet(e) {
       for (var i = 0; i < names.length; i++) {
         result[names[i]] = sheetToObjects(names[i]);
       }
-      return jsonResponse({ ok: true, timestamp: new Date().toISOString(), data: result });
+      return jsonResponse({
+        ok: true,
+        timestamp: new Date().toISOString(),
+        secondaryConfigured: Boolean(resolveSecondarySpreadsheetId()),
+        data: result
+      });
     }
     return jsonResponse({ ok: true, app: 'NAYAKA v2.0 GAS Backend', timezone: 'Asia/Jakarta' });
   } catch (err) {

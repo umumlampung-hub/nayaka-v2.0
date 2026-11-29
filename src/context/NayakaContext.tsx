@@ -7,12 +7,18 @@ import {
   AppNotification,
   AppSettings,
   AssetAuthority,
+  AtkItem,
+  AtkRequest,
+  AtkRequestLine,
+  AtkRequestStatus,
   AuditLogEntry,
   AvailabilityEntry,
   AvailabilityKind,
   AvailabilityStatus,
   AvailabilitySubjectType,
   AVAILABILITY_KIND_LABELS,
+  BudgetPlan,
+  BudgetRealization,
   Category,
   ConflictDetail,
   Driver,
@@ -25,6 +31,10 @@ import {
   LoanType,
   MaintenanceRecord,
   MenuViewId,
+  OfficialResidence,
+  ResidenceRequest,
+  ResidenceRequestStatus,
+  ResidenceRequestType,
   Unit,
   User,
   UserRole,
@@ -65,6 +75,7 @@ import { generateSalt, generateSecretResetCode, hashPassword, uid, verifyPasswor
 import { addDaysWib, expandDateRange, formatTanggalId, getGreetingWib, nowWibIso, todayWib } from '../utils/dateWib';
 import { buildAllFleetReports } from '../utils/fleetAnalytics';
 import {
+  canAccessAtkOrResidence,
   canAccessMenu,
   canApproveAvailability,
   canApproveEquipmentLoan,
@@ -75,8 +86,11 @@ import {
   canCreateAgenda,
   canDelegateAgenda,
   canEditMinutesOrActionItem,
+  canManageAtk,
   canManageDrivers,
   canManageEquipment,
+  canManageFinance,
+  canManageResidence,
   canManageVehicles,
   canModifyAgenda,
   canModifyAvailability,
@@ -277,6 +291,57 @@ interface NayakaContextValue {
   saveMaintenance: (record: SaveMaintenancePayload) => Promise<void>;
   saveFuelLog: (payload: SaveFuelLogPayload) => Promise<{ ok: boolean; error?: string }>;
   deleteFuelLog: (id: string) => Promise<void>;
+
+  // Pengelolaan Keuangan (Triwulanan Akumulatif)
+  saveBudgetPlan: (
+    plan: Omit<BudgetPlan, 'id' | 'updatedBy' | 'updatedAt'> & { id?: string }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  deleteBudgetPlan: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  saveBudgetRealization: (
+    realization: Omit<BudgetRealization, 'id' | 'dicatatOleh' | 'createdAt'> & { id?: string }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  deleteBudgetRealization: (id: string) => Promise<{ ok: boolean; error?: string }>;
+
+  // ATK & Rumah Dinas
+  saveAtkItem: (
+    item: Omit<AtkItem, 'id' | 'updatedAt'> & { id?: string }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  deleteAtkItem: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  submitAtkRequest: (payload: {
+    tanggal: string;
+    items: AtkRequestLine[];
+    keperluan: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  decideAtkRequest: (
+    requestId: string,
+    decision: Extract<AtkRequestStatus, 'DISETUJUI' | 'SELESAI' | 'DITOLAK'>,
+    options?: {
+      catatanApproval?: string;
+      approvedQuantities?: Record<string, number>;
+    }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  cancelAtkRequest: (requestId: string) => Promise<void>;
+
+  saveOfficialResidence: (
+    residence: Omit<OfficialResidence, 'id' | 'updatedAt'> & { id?: string }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  deleteOfficialResidence: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  submitResidenceRequest: (payload: {
+    jenis: ResidenceRequestType;
+    residenceId?: string;
+    tanggalPengajuan: string;
+    alasanAtauKeluhan: string;
+    estimasiBiaya?: number;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  decideResidenceRequest: (
+    requestId: string,
+    decision: Extract<ResidenceRequestStatus, 'DISETUJUI' | 'PROSES' | 'SELESAI' | 'DITOLAK'>,
+    options?: {
+      residenceId?: string;
+      catatanApproval?: string;
+    }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  cancelResidenceRequest: (requestId: string) => Promise<void>;
 
   // Master Data & Admin
   saveVehicle: (vehicle: Omit<Vehicle, 'id'> & { id?: string }) => Promise<void>;
@@ -625,7 +690,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     async (snapOverride?: NayakaSnapshot, actorOverride?: User | null, showToast = false) => {
       const actor = actorOverride === undefined ? currentUser : actorOverride;
       if (!actor || isGuest(actor)) return;
-      if (actor.role !== 'ADMIN' && actor.role !== 'PENGELOLA_ASET') return;
+      if (!canManageVehicles(actor)) return;
 
       const snap = snapOverride ?? dataRef.current;
       const reports = buildAllFleetReports(
@@ -1075,7 +1140,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             if (Date.now() - lastPullAtRef.current >= RESUME_MIN_STALE_MS) {
               void syncNow('pull', { silent: true, forcePull: true });
             }
-            if (loggedUser.role === 'ADMIN' || loggedUser.role === 'PENGELOLA_ASET') {
+            if (canManageVehicles(loggedUser)) {
               void syncFleetComplianceNotifications(undefined, loggedUser, true);
             }
             return { ok: true };
@@ -1119,7 +1184,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           variant: 'success',
         });
       }
-      if (user.role === 'ADMIN' || user.role === 'PENGELOLA_ASET') {
+      if (canManageVehicles(user)) {
         void syncFleetComplianceNotifications(undefined, user, true);
       }
       return { ok: true };
@@ -2710,6 +2775,505 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [currentUser, pushToast, refreshData, writeAudit]
   );
 
+  // PENGELOLAAN KEUANGAN (TRIWULANAN AKUMULATIF)
+  const saveBudgetPlan = useCallback(
+    async (plan: Omit<BudgetPlan, 'id' | 'updatedBy' | 'updatedAt'> & { id?: string }) => {
+      if (!currentUser || !canManageFinance(currentUser)) {
+        return { ok: false, error: 'Akses ditolak. Khusus Admin atau Pengelola Keuangan.' };
+      }
+      const item: BudgetPlan = {
+        ...plan,
+        id: plan.id ?? uid('bpl'),
+        updatedBy: currentUser.nama,
+        updatedAt: nowWibIso(),
+      };
+      await upsertEntity('budgetPlans', item);
+      await writeAudit(
+        plan.id ? 'UBAH_RENCANA_ANGGARAN' : 'TAMBAH_RENCANA_ANGGARAN',
+        'BudgetPlans',
+        item.id,
+        `TA ${item.tahunAnggaran} · ${item.namaProgram} (Pagu Rp ${item.paguTotal.toLocaleString('id-ID')})`
+      );
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({
+        title: 'Rencana Anggaran Tersimpan',
+        message: `${item.namaProgram} (TA ${item.tahunAnggaran}) berhasil disimpan.`,
+        variant: 'success',
+      });
+      return { ok: true };
+    },
+    [currentUser, pushToast, refreshData, writeAudit]
+  );
+
+  const deleteBudgetPlan = useCallback(
+    async (id: string) => {
+      if (!currentUser || !canManageFinance(currentUser)) {
+        return { ok: false, error: 'Akses ditolak. Khusus Admin atau Pengelola Keuangan.' };
+      }
+      const target = data.budgetPlans.find((b) => b.id === id);
+      await deleteEntity('budgetPlans', id);
+      await writeAudit('HAPUS_RENCANA_ANGGARAN', 'BudgetPlans', id, target?.namaProgram || id);
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({ title: 'Rencana Anggaran Dihapus', message: target?.namaProgram || 'Item dihapus.', variant: 'info' });
+      return { ok: true };
+    },
+    [currentUser, data.budgetPlans, pushToast, refreshData, writeAudit]
+  );
+
+  const saveBudgetRealization = useCallback(
+    async (realization: Omit<BudgetRealization, 'id' | 'dicatatOleh' | 'createdAt'> & { id?: string }) => {
+      if (!currentUser || !canManageFinance(currentUser)) {
+        return { ok: false, error: 'Akses ditolak. Khusus Admin atau Pengelola Keuangan.' };
+      }
+      const existing = realization.id ? data.budgetRealizations.find((r) => r.id === realization.id) : undefined;
+      const item: BudgetRealization = {
+        ...realization,
+        id: realization.id ?? uid('bre'),
+        dicatatOleh: existing?.dicatatOleh || currentUser.nama,
+        createdAt: existing?.createdAt || nowWibIso(),
+      };
+      await upsertEntity('budgetRealizations', item);
+      await writeAudit(
+        realization.id ? 'UBAH_REALISASI_ANGGARAN' : 'CATAT_REALISASI_ANGGARAN',
+        'BudgetRealizations',
+        item.id,
+        `TW ${item.triwulan} TA ${item.tahunAnggaran} · Rp ${item.nominal.toLocaleString('id-ID')} (${item.uraian})`
+      );
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({
+        title: 'Realisasi Belanja Tercatat',
+        message: `TW ${item.triwulan} · Rp ${item.nominal.toLocaleString('id-ID')} disimpan.`,
+        variant: 'success',
+      });
+      return { ok: true };
+    },
+    [currentUser, data.budgetRealizations, pushToast, refreshData, writeAudit]
+  );
+
+  const deleteBudgetRealization = useCallback(
+    async (id: string) => {
+      if (!currentUser || !canManageFinance(currentUser)) {
+        return { ok: false, error: 'Akses ditolak. Khusus Admin atau Pengelola Keuangan.' };
+      }
+      const target = data.budgetRealizations.find((r) => r.id === id);
+      await deleteEntity('budgetRealizations', id);
+      await writeAudit('HAPUS_REALISASI_ANGGARAN', 'BudgetRealizations', id, target?.uraian || id);
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({ title: 'Realisasi Belanja Dihapus', message: target?.uraian || 'Data dihapus.', variant: 'info' });
+      return { ok: true };
+    },
+    [currentUser, data.budgetRealizations, pushToast, refreshData, writeAudit]
+  );
+
+  // ATK & PERSEDIAAN
+  const saveAtkItem = useCallback(
+    async (item: Omit<AtkItem, 'id' | 'updatedAt'> & { id?: string }) => {
+      if (!currentUser || !canManageAtk(currentUser)) {
+        return { ok: false, error: 'Akses ditolak. Khusus Admin atau Pengelola Aset (Kewenangan ATK).' };
+      }
+      const saved: AtkItem = {
+        ...item,
+        id: item.id ?? uid('atk'),
+        updatedAt: nowWibIso(),
+      };
+      await upsertEntity('atkItems', saved);
+      await writeAudit(item.id ? 'UBAH_ATK' : 'TAMBAH_ATK', 'AtkItems', saved.id, `${saved.kode} - ${saved.nama} (Stok: ${saved.stokTersedia} ${saved.satuan})`);
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({ title: 'Data Barang ATK Tersimpan', message: `${saved.nama} · Stok ${saved.stokTersedia} ${saved.satuan}`, variant: 'success' });
+      return { ok: true };
+    },
+    [currentUser, pushToast, refreshData, writeAudit]
+  );
+
+  const deleteAtkItem = useCallback(
+    async (id: string) => {
+      if (!currentUser || !canManageAtk(currentUser)) {
+        return { ok: false, error: 'Akses ditolak. Khusus Pengelola ATK.' };
+      }
+      const target = data.atkItems.find((i) => i.id === id);
+      await deleteEntity('atkItems', id);
+      await writeAudit('HAPUS_ATK', 'AtkItems', id, target?.nama || id);
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({ title: 'Barang ATK Dihapus', message: target?.nama || 'Item ATK dihapus.', variant: 'info' });
+      return { ok: true };
+    },
+    [currentUser, data.atkItems, pushToast, refreshData, writeAudit]
+  );
+
+  const submitAtkRequest = useCallback(
+    async (payload: { tanggal: string; items: AtkRequestLine[]; keperluan: string }) => {
+      if (!currentUser || !canAccessAtkOrResidence(currentUser)) {
+        return { ok: false, error: 'Akun ini tidak memiliki akses pengajuan permintaan ATK.' };
+      }
+      const validItems = payload.items.filter((l) => l.itemId && l.jumlahDiminta > 0);
+      if (validItems.length === 0) {
+        return { ok: false, error: 'Pilih minimal 1 item ATK dengan jumlah > 0.' };
+      }
+      const nowIso = nowWibIso();
+      const reqItem: AtkRequest = {
+        id: uid('atkr'),
+        pemohonId: currentUser.id,
+        unitId: currentUser.unitId,
+        tanggal: payload.tanggal || todayWib(),
+        items: validItems,
+        keperluan: payload.keperluan.trim() || 'Kebutuhan operasional unit kerja',
+        status: 'MENUNGGU',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      const notif: AppNotification = {
+        id: uid('ntf'),
+        targetRole: 'PENGELOLA_ASET',
+        judul: 'Permintaan ATK Baru',
+        pesan: `${currentUser.nama} mengajukan ${validItems.length} jenis ATK (${reqItem.keperluan}).`,
+        tipe: 'ATK_RUMDIN',
+        targetTab: 'atk-rumah-dinas',
+        targetRecordId: reqItem.id,
+        isRead: false,
+        createdAt: nowIso,
+      };
+      await upsertEntity('atkRequests', reqItem);
+      await upsertEntity('notifications', notif);
+      await writeAudit('AJUKAN_ATK', 'AtkRequests', reqItem.id, `${validItems.length} item ATK diajukan oleh ${currentUser.nama}`);
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({ title: 'Permintaan ATK Terkirim', message: 'Menunggu persetujuan & penyiapan oleh Pengelola Aset.', variant: 'success' });
+      return { ok: true };
+    },
+    [currentUser, pushToast, refreshData, writeAudit]
+  );
+
+  const decideAtkRequest = useCallback(
+    async (
+      requestId: string,
+      decision: Extract<AtkRequestStatus, 'DISETUJUI' | 'SELESAI' | 'DITOLAK'>,
+      options?: { catatanApproval?: string; approvedQuantities?: Record<string, number> }
+    ) => {
+      if (!currentUser || !canManageAtk(currentUser)) {
+        return { ok: false, error: 'Khusus Admin atau Pengelola Aset dengan kewenangan ATK.' };
+      }
+      const target = data.atkRequests.find((r) => r.id === requestId);
+      if (!target) return { ok: false, error: 'Permintaan ATK tidak ditemukan.' };
+
+      const nowIso = nowWibIso();
+      const updatedItems: AtkRequestLine[] = target.items.map((line) => {
+        const overrideQty = options?.approvedQuantities?.[line.itemId];
+        const qty =
+          overrideQty !== undefined && Number.isFinite(overrideQty) && overrideQty >= 0
+            ? overrideQty
+            : line.jumlahDisetujui ?? line.jumlahDiminta;
+        return { ...line, jumlahDisetujui: qty };
+      });
+
+      const updatedReq: AtkRequest = {
+        ...target,
+        items: updatedItems,
+        status: decision,
+        catatanApproval: options?.catatanApproval?.trim() || target.catatanApproval,
+        approvedBy: target.approvedBy || currentUser.nama,
+        diserahkanOleh: decision === 'SELESAI' ? currentUser.nama : target.diserahkanOleh,
+        waktuSerah: decision === 'SELESAI' ? nowIso : target.waktuSerah,
+        updatedAt: nowIso,
+      };
+
+      const itemUpdates: AtkItem[] = [];
+      if (decision === 'SELESAI' && target.status !== 'SELESAI') {
+        for (const line of updatedItems) {
+          const qtyToDeduct = line.jumlahDisetujui ?? line.jumlahDiminta;
+          if (qtyToDeduct <= 0) continue;
+          const inv = data.atkItems.find((i) => i.id === line.itemId);
+          if (inv) {
+            itemUpdates.push({
+              ...inv,
+              stokTersedia: Math.max(0, inv.stokTersedia - qtyToDeduct),
+              updatedAt: nowIso,
+            });
+          }
+        }
+      }
+
+      if (itemUpdates.length > 0) {
+        await upsertManyEntities('atkItems', itemUpdates);
+      }
+      await upsertEntity('atkRequests', updatedReq);
+
+      const notif: AppNotification = {
+        id: uid('ntf'),
+        targetUserId: target.pemohonId,
+        judul:
+          decision === 'SELESAI'
+            ? 'ATK Diserahkan / Selesai'
+            : decision === 'DISETUJUI'
+              ? 'Permintaan ATK Disetujui'
+              : 'Permintaan ATK Ditolak',
+        pesan:
+          decision === 'SELESAI'
+            ? `Permintaan ATK (${target.keperluan}) telah diserahkan oleh ${currentUser.nama}.`
+            : decision === 'DISETUJUI'
+              ? `Permintaan ATK Anda disetujui dan siap diambil di bagian TURT.`
+              : `Permintaan ATK Anda ditolak${options?.catatanApproval ? `: ${options.catatanApproval}` : '.'}`,
+        tipe: 'ATK_RUMDIN',
+        targetTab: 'atk-rumah-dinas',
+        targetRecordId: target.id,
+        isRead: false,
+        createdAt: nowIso,
+      };
+      await upsertEntity('notifications', notif);
+      await writeAudit(`ATK_${decision}`, 'AtkRequests', target.id, `${target.keperluan} -> ${decision}`);
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({
+        title: `Permintaan ATK ${decision}`,
+        message: decision === 'SELESAI' ? 'Stok gudang ATK otomatis diperbarui.' : 'Status permintaan ATK diperbarui.',
+        variant: decision === 'DITOLAK' ? 'warning' : 'success',
+      });
+      return { ok: true };
+    },
+    [currentUser, data.atkItems, data.atkRequests, pushToast, refreshData, writeAudit]
+  );
+
+  const cancelAtkRequest = useCallback(
+    async (requestId: string) => {
+      if (!currentUser) return;
+      const target = data.atkRequests.find((r) => r.id === requestId);
+      if (!target) return;
+      if (target.pemohonId !== currentUser.id && !canManageAtk(currentUser)) return;
+      const updated: AtkRequest = { ...target, status: 'DIBATALKAN', updatedAt: nowWibIso() };
+      await upsertEntity('atkRequests', updated);
+      await writeAudit('BATAL_ATK', 'AtkRequests', target.id, target.keperluan);
+      await refreshData();
+      pushToast({ title: 'Permintaan ATK Dibatalkan', message: target.keperluan, variant: 'info' });
+    },
+    [currentUser, data.atkRequests, pushToast, refreshData, writeAudit]
+  );
+
+  // RUMAH DINAS
+  const saveOfficialResidence = useCallback(
+    async (residence: Omit<OfficialResidence, 'id' | 'updatedAt'> & { id?: string }) => {
+      if (!currentUser || !canManageResidence(currentUser)) {
+        return { ok: false, error: 'Akses ditolak. Khusus Admin atau Pengelola Aset (Kewenangan Rumah Dinas).' };
+      }
+      const saved: OfficialResidence = {
+        ...residence,
+        id: residence.id ?? uid('rmd'),
+        updatedAt: nowWibIso(),
+      };
+      await upsertEntity('officialResidences', saved);
+      await writeAudit(
+        residence.id ? 'UBAH_RUMAH_DINAS' : 'TAMBAH_RUMAH_DINAS',
+        'OfficialResidences',
+        saved.id,
+        `${saved.kode} - ${saved.namaUnit} (${saved.status})`
+      );
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({ title: 'Data Rumah Dinas Tersimpan', message: `${saved.kode} · ${saved.namaUnit}`, variant: 'success' });
+      return { ok: true };
+    },
+    [currentUser, pushToast, refreshData, writeAudit]
+  );
+
+  const deleteOfficialResidence = useCallback(
+    async (id: string) => {
+      if (!currentUser || !canManageResidence(currentUser)) {
+        return { ok: false, error: 'Akses ditolak. Khusus Pengelola Rumah Dinas.' };
+      }
+      const target = data.officialResidences.find((r) => r.id === id);
+      await deleteEntity('officialResidences', id);
+      await writeAudit('HAPUS_RUMAH_DINAS', 'OfficialResidences', id, target?.namaUnit || id);
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({ title: 'Unit Rumah Dinas Dihapus', message: target?.namaUnit || 'Data dihapus.', variant: 'info' });
+      return { ok: true };
+    },
+    [currentUser, data.officialResidences, pushToast, refreshData, writeAudit]
+  );
+
+  const submitResidenceRequest = useCallback(
+    async (payload: {
+      jenis: ResidenceRequestType;
+      residenceId?: string;
+      tanggalPengajuan: string;
+      alasanAtauKeluhan: string;
+      estimasiBiaya?: number;
+    }) => {
+      if (!currentUser || !canAccessAtkOrResidence(currentUser)) {
+        return { ok: false, error: 'Akun ini tidak memiliki akses pengajuan Rumah Dinas.' };
+      }
+      const nowIso = nowWibIso();
+      const item: ResidenceRequest = {
+        id: uid('rmdr'),
+        jenis: payload.jenis,
+        residenceId: payload.residenceId || undefined,
+        pemohonId: currentUser.id,
+        unitId: currentUser.unitId,
+        tanggalPengajuan: payload.tanggalPengajuan || todayWib(),
+        alasanAtauKeluhan: payload.alasanAtauKeluhan.trim() || '-',
+        estimasiBiaya: payload.estimasiBiaya,
+        status: 'MENUNGGU',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      const unitInfo = item.residenceId
+        ? data.officialResidences.find((r) => r.id === item.residenceId)?.namaUnit || ''
+        : '';
+      const notif: AppNotification = {
+        id: uid('ntf'),
+        targetRole: 'PENGELOLA_ASET',
+        judul: `Permohonan Rumah Dinas (${item.jenis})`,
+        pesan: `${currentUser.nama} mengajukan ${item.jenis.toLowerCase()} ${unitInfo ? `untuk ${unitInfo}` : ''}: ${item.alasanAtauKeluhan}`,
+        tipe: 'ATK_RUMDIN',
+        targetTab: 'atk-rumah-dinas',
+        targetRecordId: item.id,
+        isRead: false,
+        createdAt: nowIso,
+      };
+      await upsertEntity('residenceRequests', item);
+      await upsertEntity('notifications', notif);
+      await writeAudit('AJUKAN_RUMAH_DINAS', 'ResidenceRequests', item.id, `${item.jenis}: ${item.alasanAtauKeluhan}`);
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({ title: 'Permohonan Rumah Dinas Terkirim', message: 'Menunggu tindak lanjut Pengelola Aset.', variant: 'success' });
+      return { ok: true };
+    },
+    [currentUser, data.officialResidences, pushToast, refreshData, writeAudit]
+  );
+
+  const decideResidenceRequest = useCallback(
+    async (
+      requestId: string,
+      decision: Extract<ResidenceRequestStatus, 'DISETUJUI' | 'PROSES' | 'SELESAI' | 'DITOLAK'>,
+      options?: { residenceId?: string; catatanApproval?: string }
+    ) => {
+      if (!currentUser || !canManageResidence(currentUser)) {
+        return { ok: false, error: 'Khusus Admin atau Pengelola Aset dengan kewenangan Rumah Dinas.' };
+      }
+      const target = data.residenceRequests.find((r) => r.id === requestId);
+      if (!target) return { ok: false, error: 'Permohonan rumah dinas tidak ditemukan.' };
+
+      const nowIso = nowWibIso();
+      const targetResId = options?.residenceId || target.residenceId;
+      const updatedReq: ResidenceRequest = {
+        ...target,
+        residenceId: targetResId,
+        status: decision,
+        catatanApproval: options?.catatanApproval?.trim() || target.catatanApproval,
+        approvedBy: currentUser.nama,
+        updatedAt: nowIso,
+      };
+
+      const residence = targetResId ? data.officialResidences.find((r) => r.id === targetResId) : undefined;
+      const applicant = data.users.find((u) => u.id === target.pemohonId);
+      let updatedResidence: OfficialResidence | null = null;
+
+      if (residence && decision !== 'DITOLAK') {
+        if (target.jenis === 'PENEMPATAN' && (decision === 'DISETUJUI' || decision === 'SELESAI')) {
+          updatedResidence = {
+            ...residence,
+            status: 'DIHUNI',
+            penghuniUserId: target.pemohonId,
+            penghuniNama: applicant?.nama || residence.penghuniNama || 'Penghuni',
+            tanggalMulaiHuni: todayWib(),
+            updatedAt: nowIso,
+          };
+        } else if (target.jenis === 'PERBAIKAN') {
+          if (decision === 'PROSES') {
+            updatedResidence = { ...residence, status: 'PERBAIKAN', kondisi: 'PERAWATAN', updatedAt: nowIso };
+          } else if (decision === 'SELESAI') {
+            updatedResidence = {
+              ...residence,
+              status: residence.penghuniUserId ? 'DIHUNI' : 'TERSEDIA',
+              kondisi: 'BAIK',
+              updatedAt: nowIso,
+            };
+          }
+        } else if (target.jenis === 'PENGEMBALIAN' && (decision === 'DISETUJUI' || decision === 'SELESAI')) {
+          updatedResidence = {
+            ...residence,
+            status: 'TERSEDIA',
+            penghuniUserId: undefined,
+            penghuniNama: undefined,
+            tanggalMulaiHuni: undefined,
+            updatedAt: nowIso,
+          };
+        }
+      }
+
+      if (updatedResidence) {
+        await upsertEntity('officialResidences', updatedResidence);
+      }
+      await upsertEntity('residenceRequests', updatedReq);
+
+      const notif: AppNotification = {
+        id: uid('ntf'),
+        targetUserId: target.pemohonId,
+        judul: `Permohonan Rumah Dinas ${decision}`,
+        pesan: `Permohonan ${target.jenis.toLowerCase()} Anda${residence ? ` (${residence.namaUnit})` : ''} berstatus ${decision}.`,
+        tipe: 'ATK_RUMDIN',
+        targetTab: 'atk-rumah-dinas',
+        targetRecordId: target.id,
+        isRead: false,
+        createdAt: nowIso,
+      };
+      await upsertEntity('notifications', notif);
+      await writeAudit(`RUMDIN_${decision}`, 'ResidenceRequests', target.id, `${target.jenis} -> ${decision}`);
+      await refreshData();
+      if (lastMutationErrorRef.current) {
+        return { ok: false, error: lastMutationErrorRef.current };
+      }
+      pushToast({
+        title: `Permohonan Rumah Dinas ${decision}`,
+        message: updatedResidence ? `Status hunian ${updatedResidence.kode} ikut diperbarui.` : 'Status permohonan diperbarui.',
+        variant: decision === 'DITOLAK' ? 'warning' : 'success',
+      });
+      return { ok: true };
+    },
+    [currentUser, data.officialResidences, data.residenceRequests, data.users, pushToast, refreshData, writeAudit]
+  );
+
+  const cancelResidenceRequest = useCallback(
+    async (requestId: string) => {
+      if (!currentUser) return;
+      const target = data.residenceRequests.find((r) => r.id === requestId);
+      if (!target) return;
+      if (target.pemohonId !== currentUser.id && !canManageResidence(currentUser)) return;
+      const updated: ResidenceRequest = { ...target, status: 'DIBATALKAN', updatedAt: nowWibIso() };
+      await upsertEntity('residenceRequests', updated);
+      await writeAudit('BATAL_RUMAH_DINAS', 'ResidenceRequests', target.id, target.alasanAtauKeluhan);
+      await refreshData();
+      pushToast({ title: 'Permohonan Rumah Dinas Dibatalkan', message: target.alasanAtauKeluhan, variant: 'info' });
+    },
+    [currentUser, data.residenceRequests, pushToast, refreshData, writeAudit]
+  );
+
   // MASTER DATA & ADMIN
   const saveVehicle = useCallback(
     async (vehicle: Omit<Vehicle, 'id'> & { id?: string }) => {
@@ -3349,6 +3913,20 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     saveMaintenance,
     saveFuelLog,
     deleteFuelLog,
+    saveBudgetPlan,
+    deleteBudgetPlan,
+    saveBudgetRealization,
+    deleteBudgetRealization,
+    saveAtkItem,
+    deleteAtkItem,
+    submitAtkRequest,
+    decideAtkRequest,
+    cancelAtkRequest,
+    saveOfficialResidence,
+    deleteOfficialResidence,
+    submitResidenceRequest,
+    decideResidenceRequest,
+    cancelResidenceRequest,
     saveVehicle,
     deleteVehicle,
     saveEquipment,

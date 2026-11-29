@@ -10,7 +10,9 @@ import {
   Car,
   ChevronLeft,
   ChevronRight,
+  Landmark,
   MapPin,
+  PackageCheck,
 } from 'lucide-react';
 import { useNayaka } from '../../context/NayakaContext';
 import { AVAILABILITY_KIND_LABELS, Agenda, AgendaStatus } from '../../types/nayaka';
@@ -27,10 +29,12 @@ import {
   todayWib,
 } from '../../utils/dateWib';
 import {
+  canAccessAtkOrResidence,
   canAccessExecutiveSpace,
   canAccessMenu,
   canApproveAvailability,
   canCreateAgenda,
+  canManageVehicles,
   canSubmitLoan,
   isAgendaInUnitScope,
   isGuest,
@@ -204,7 +208,8 @@ export const DashboardView: React.FC = () => {
 
   const showFleetComplianceBanner =
     !!currentUser &&
-    ['ADMIN', 'PENGELOLA_ASET', 'KEPALA_KANWIL', 'SEKRETARIS_KANWIL'].includes(currentUser.role);
+    (canManageVehicles(currentUser) ||
+      ['ADMIN', 'KEPALA_KANWIL', 'SEKRETARIS_KANWIL'].includes(currentUser.role));
 
   const fleetComplianceAlert = useMemo(() => {
     if (!showFleetComplianceBanner) return { totalAlerts: 0, serviceCount: 0, stnkCount: 0 };
@@ -310,6 +315,26 @@ export const DashboardView: React.FC = () => {
               >
                 <Car className="h-4 w-4 text-[#D9AA43]" />
                 <span>Pinjam Mobil / Alat</span>
+              </button>
+            )}
+            {canAccessAtkOrResidence(currentUser) && (
+              <button
+                type="button"
+                onClick={() => setActiveMenu('atk-rumah-dinas')}
+                className="inline-flex h-10 items-center gap-2 rounded-xl border border-white/30 bg-white/10 px-4 text-xs font-semibold text-white backdrop-blur-xs hover:bg-white/20"
+              >
+                <PackageCheck className="h-4 w-4 text-[#D9AA43]" />
+                <span>ATK &amp; Rumah Dinas</span>
+              </button>
+            )}
+            {currentUser?.role === 'PENGELOLA_KEUANGAN' && (
+              <button
+                type="button"
+                onClick={() => setActiveMenu('pengelolaan-keuangan')}
+                className="inline-flex h-10 items-center gap-2 rounded-xl bg-[#D9AA43] px-4 text-xs font-bold text-[#092653] hover:bg-[#e4b855]"
+              >
+                <Landmark className="h-4 w-4" />
+                <span>Pengelolaan Keuangan</span>
               </button>
             )}
             {currentUser?.role === 'PENGELOLA_DINAS_LUAR' && (

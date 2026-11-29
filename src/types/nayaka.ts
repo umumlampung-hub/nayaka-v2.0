@@ -4,13 +4,22 @@ export type UserRole =
   | 'SEKRETARIS_UNIT'
   | 'PENGELOLA_ASET'
   | 'PENGELOLA_DINAS_LUAR'
+  | 'PENGELOLA_KEUANGAN'
   | 'KEPALA_KANWIL'
   | 'KEPALA_BAGIAN'
   | 'PEGAWAI'
   | 'PENGEMUDI'
   | 'TAMU';
 
-export type AssetAuthority = 'NONE' | 'KENDARAAN' | 'PERALATAN' | 'KEDUANYA';
+export type AssetAuthority =
+  | 'NONE'
+  | 'KENDARAAN'
+  | 'PERALATAN'
+  | 'KEDUANYA'
+  | 'ATK'
+  | 'RUMAH_DINAS'
+  | 'ATK_RUMAH_DINAS'
+  | 'SEMUA';
 
 export type UserStatus = 'PENDING' | 'AKTIF' | 'NONAKTIF';
 
@@ -271,7 +280,13 @@ export interface AvailabilityEntry {
   updatedAt: string;
 }
 
-export type NotificationType = 'AGENDA' | 'PEMINJAMAN' | 'BENTROK' | 'SISTEM';
+export type NotificationType =
+  | 'AGENDA'
+  | 'PEMINJAMAN'
+  | 'BENTROK'
+  | 'SISTEM'
+  | 'KEUANGAN'
+  | 'ATK_RUMDIN';
 
 export interface AppNotification {
   id: string;
@@ -301,6 +316,7 @@ export interface AuditLogEntry {
 
 export interface AppSettings {
   gasWebAppUrl: string;
+  secondarySpreadsheetId?: string;
   waAdminName: string;
   waAdminPhone: string;
   meetingRooms: string[];
@@ -319,12 +335,155 @@ export interface SyncQueueItem {
   createdAt: string;
 }
 
+export type QuarterNumber = 1 | 2 | 3 | 4;
+
+export interface BudgetPlan {
+  id: string;
+  tahunAnggaran: number;
+  unitId: string;
+  kodeAkun: string;
+  namaProgram: string;
+  paguTotal: number;
+  rencanaQ1: number;
+  rencanaQ2: number;
+  rencanaQ3: number;
+  rencanaQ4: number;
+  catatan: string;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface BudgetRealization {
+  id: string;
+  tahunAnggaran: number;
+  unitId: string;
+  planId?: string;
+  triwulan: QuarterNumber;
+  tanggal: string; // YYYY-MM-DD (WIB)
+  nomorDokumen: string;
+  nominal: number;
+  uraian: string;
+  dicatatOleh: string;
+  createdAt: string;
+}
+
+export type AtkCategory =
+  | 'ALAT_TULIS'
+  | 'KERTAS_CETAK'
+  | 'PERLENGKAPAN_KANTOR'
+  | 'TINTA_TONER'
+  | 'LAINNYA';
+
+export const ATK_CATEGORY_LABELS: Record<AtkCategory, string> = {
+  ALAT_TULIS: 'Alat Tulis',
+  KERTAS_CETAK: 'Kertas & Cetak',
+  PERLENGKAPAN_KANTOR: 'Perlengkapan Kantor',
+  TINTA_TONER: 'Tinta & Toner',
+  LAINNYA: 'Lainnya',
+};
+
+export interface AtkItem {
+  id: string;
+  kode: string;
+  nama: string;
+  kategori: AtkCategory;
+  satuan: string;
+  stokTersedia: number;
+  stokMinimum: number;
+  keterangan: string;
+  updatedAt: string;
+}
+
+export interface AtkRequestLine {
+  itemId: string;
+  namaBarang: string;
+  satuan: string;
+  jumlahDiminta: number;
+  jumlahDisetujui?: number;
+}
+
+export type AtkRequestStatus = 'MENUNGGU' | 'DISETUJUI' | 'SELESAI' | 'DITOLAK' | 'DIBATALKAN';
+
+export interface AtkRequest {
+  id: string;
+  pemohonId: string;
+  unitId: string;
+  tanggal: string; // YYYY-MM-DD (WIB)
+  items: AtkRequestLine[];
+  keperluan: string;
+  status: AtkRequestStatus;
+  catatanApproval?: string;
+  approvedBy?: string;
+  diserahkanOleh?: string;
+  waktuSerah?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ResidenceGrade = 'GOL_I' | 'GOL_II' | 'GOL_III';
+export type ResidenceStatus = 'TERSEDIA' | 'DIHUNI' | 'PERBAIKAN';
+
+export const RESIDENCE_GRADE_LABELS: Record<ResidenceGrade, string> = {
+  GOL_I: 'Golongan I (Jabatan)',
+  GOL_II: 'Golongan II (Pelaksana/Kasi)',
+  GOL_III: 'Golongan III (Umum)',
+};
+
+export interface OfficialResidence {
+  id: string;
+  kode: string;
+  namaUnit: string;
+  alamat: string;
+  golongan: ResidenceGrade;
+  kapasitasKamar: number;
+  kondisi: AssetCondition;
+  status: ResidenceStatus;
+  penghuniUserId?: string;
+  penghuniNama?: string;
+  tanggalMulaiHuni?: string; // YYYY-MM-DD
+  catatan: string;
+  updatedAt: string;
+}
+
+export type ResidenceRequestType = 'PENEMPATAN' | 'PERBAIKAN' | 'PENGEMBALIAN';
+export type ResidenceRequestStatus =
+  | 'MENUNGGU'
+  | 'DISETUJUI'
+  | 'PROSES'
+  | 'SELESAI'
+  | 'DITOLAK'
+  | 'DIBATALKAN';
+
+export const RESIDENCE_REQUEST_TYPE_LABELS: Record<ResidenceRequestType, string> = {
+  PENEMPATAN: 'Permohonan Penempatan / Huni',
+  PERBAIKAN: 'Laporan Perbaikan / Pemeliharaan',
+  PENGEMBALIAN: 'Pengembalian Kunci / Keluar',
+};
+
+export interface ResidenceRequest {
+  id: string;
+  jenis: ResidenceRequestType;
+  residenceId?: string;
+  pemohonId: string;
+  unitId: string;
+  tanggalPengajuan: string; // YYYY-MM-DD (WIB)
+  alasanAtauKeluhan: string;
+  estimasiBiaya?: number;
+  status: ResidenceRequestStatus;
+  catatanApproval?: string;
+  approvedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type MenuViewId =
   | 'dashboard'
   | 'ruang-pimpinan'
   | 'kalender'
   | 'analitik'
   | 'peminjaman'
+  | 'atk-rumah-dinas'
+  | 'pengelolaan-keuangan'
   | 'rekam-agenda'
   | 'kelola-user'
   | 'inventaris-baru'
@@ -345,11 +504,23 @@ export const ROLE_LABELS: Record<UserRole, string> = {
   ADMIN: 'Administrator',
   SEKRETARIS_KANWIL: 'Sekretaris Kepala Kanwil',
   SEKRETARIS_UNIT: 'Sekretaris Bagian/Bidang',
-  PENGELOLA_ASET: 'Pengelola Kendaraan & Peralatan',
+  PENGELOLA_ASET: 'Pengelola Aset & Rumah Tangga',
   PENGELOLA_DINAS_LUAR: 'Pengelola Dinas Luar dan Cuti',
+  PENGELOLA_KEUANGAN: 'Pengelola Keuangan',
   KEPALA_KANWIL: 'Kepala Kantor Wilayah',
   KEPALA_BAGIAN: 'Kepala Bagian/Bidang',
   PEGAWAI: 'Pegawai',
   PENGEMUDI: 'Pengemudi',
   TAMU: 'Tamu (Akses Tanpa Login)',
+};
+
+export const ASSET_AUTHORITY_LABELS: Record<AssetAuthority, string> = {
+  NONE: 'Tidak Ada',
+  KENDARAAN: 'Kendaraan Dinas Saja',
+  PERALATAN: 'Peralatan Elektronik Saja',
+  KEDUANYA: 'Kendaraan & Peralatan',
+  ATK: 'ATK / Persediaan Saja',
+  RUMAH_DINAS: 'Rumah Dinas Saja',
+  ATK_RUMAH_DINAS: 'ATK & Rumah Dinas',
+  SEMUA: 'Semua Aset (Kendaraan, Peralatan, ATK & Rumdin)',
 };

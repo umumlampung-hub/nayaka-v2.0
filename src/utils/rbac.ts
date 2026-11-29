@@ -1,7 +1,13 @@
-import { ActionItem, Agenda, AvailabilityEntry, Loan, MenuViewId, User } from '../types/nayaka';
+import { ActionItem, Agenda, AssetAuthority, AvailabilityEntry, Loan, MenuViewId, User } from '../types/nayaka';
 
 export const GUEST_ALLOWED_MENUS: MenuViewId[] = ['dashboard', 'kalender', 'analitik'];
 export const DINAS_LUAR_MANAGER_ALLOWED_MENUS: MenuViewId[] = ['dashboard', 'kalender'];
+export const FINANCE_MANAGER_ALLOWED_MENUS: MenuViewId[] = [
+  'dashboard',
+  'kalender',
+  'analitik',
+  'pengelolaan-keuangan',
+];
 
 export function isGuest(user: User | null): boolean {
   return user?.role === 'TAMU';
@@ -9,6 +15,27 @@ export function isGuest(user: User | null): boolean {
 
 export function isAdmin(user: User | null): boolean {
   return user?.role === 'ADMIN';
+}
+
+export function hasAssetAuthority(
+  user: User | null,
+  domain: 'KENDARAAN' | 'PERALATAN' | 'ATK' | 'RUMAH_DINAS'
+): boolean {
+  if (!user || user.role !== 'PENGELOLA_ASET') return false;
+  const auth: AssetAuthority = user.kewenanganAset;
+  if (auth === 'SEMUA') return true;
+  switch (domain) {
+    case 'KENDARAAN':
+      return auth === 'KENDARAAN' || auth === 'KEDUANYA';
+    case 'PERALATAN':
+      return auth === 'PERALATAN' || auth === 'KEDUANYA';
+    case 'ATK':
+      return auth === 'ATK' || auth === 'ATK_RUMAH_DINAS';
+    case 'RUMAH_DINAS':
+      return auth === 'RUMAH_DINAS' || auth === 'ATK_RUMAH_DINAS';
+    default:
+      return false;
+  }
 }
 
 export function canCreateAgenda(user: User | null): boolean {
@@ -75,7 +102,9 @@ export function canDelegateAgenda(user: User | null, agenda?: Agenda): boolean {
 }
 
 export function canEditMinutesOrActionItem(user: User | null, agenda?: Agenda): boolean {
-  if (!user || user.role === 'TAMU' || user.role === 'PENGEMUDI') return false;
+  if (!user || ['TAMU', 'PENGEMUDI', 'PENGELOLA_KEUANGAN', 'PENGELOLA_DINAS_LUAR'].includes(user.role)) {
+    return false;
+  }
   if (['ADMIN', 'KEPALA_KANWIL', 'SEKRETARIS_KANWIL'].includes(user.role)) return true;
   if (user.role === 'KEPALA_BAGIAN') {
     return !agenda || isAgendaInUnitScope(user, agenda) || agenda.delegatedToUserId === user.id;
@@ -98,15 +127,11 @@ export function canUpdateActionItemStatus(user: User | null, item: ActionItem, a
 }
 
 export function canApproveVehicleLoan(user: User | null): boolean {
-  if (!user) return false;
-  if (user.role !== 'PENGELOLA_ASET') return false;
-  return user.kewenanganAset === 'KENDARAAN' || user.kewenanganAset === 'KEDUANYA';
+  return hasAssetAuthority(user, 'KENDARAAN');
 }
 
 export function canApproveEquipmentLoan(user: User | null): boolean {
-  if (!user) return false;
-  if (user.role !== 'PENGELOLA_ASET') return false;
-  return user.kewenanganAset === 'PERALATAN' || user.kewenanganAset === 'KEDUANYA';
+  return hasAssetAuthority(user, 'PERALATAN');
 }
 
 export function canApproveLoan(user: User | null, loan: Loan): boolean {
@@ -118,42 +143,66 @@ export function canApproveLoan(user: User | null, loan: Loan): boolean {
 
 export function canManageVehicles(user: User | null): boolean {
   if (!user) return false;
-  return (
-    user.role === 'ADMIN' ||
-    (user.role === 'PENGELOLA_ASET' && (user.kewenanganAset === 'KENDARAAN' || user.kewenanganAset === 'KEDUANYA'))
-  );
+  return user.role === 'ADMIN' || hasAssetAuthority(user, 'KENDARAAN');
 }
 
 export function canManageEquipment(user: User | null): boolean {
   if (!user) return false;
-  return (
-    user.role === 'ADMIN' ||
-    (user.role === 'PENGELOLA_ASET' && (user.kewenanganAset === 'PERALATAN' || user.kewenanganAset === 'KEDUANYA'))
-  );
+  return user.role === 'ADMIN' || hasAssetAuthority(user, 'PERALATAN');
 }
 
 export function canManageDrivers(user: User | null): boolean {
   if (!user) return false;
-  return (
-    user.role === 'ADMIN' ||
-    (user.role === 'PENGELOLA_ASET' && (user.kewenanganAset === 'KENDARAAN' || user.kewenanganAset === 'KEDUANYA'))
-  );
+  return user.role === 'ADMIN' || hasAssetAuthority(user, 'KENDARAAN');
 }
 
 export function canRecordFuel(user: User | null): boolean {
   if (!user) return false;
-  return user.role === 'ADMIN' || user.role === 'PENGELOLA_ASET';
+  return user.role === 'ADMIN' || hasAssetAuthority(user, 'KENDARAAN');
 }
 
 export function canSubmitLoan(user: User | null): boolean {
   if (!user) return false;
-  return !['PENGEMUDI', 'TAMU', 'PENGELOLA_DINAS_LUAR'].includes(user.role);
+  return !['PENGEMUDI', 'TAMU', 'PENGELOLA_DINAS_LUAR', 'PENGELOLA_KEUANGAN'].includes(user.role);
 }
 
 export function canCancelOwnLoan(user: User | null, loan: Loan): boolean {
   if (!user || user.role === 'TAMU') return false;
   if (loan.pemohonId === user.id && ['MENUNGGU', 'DISETUJUI'].includes(loan.status)) return true;
   return user.role === 'ADMIN';
+}
+
+// Keuangan
+export function canManageFinance(user: User | null): boolean {
+  if (!user) return false;
+  return user.role === 'ADMIN' || user.role === 'PENGELOLA_KEUANGAN';
+}
+
+export function canViewFinance(user: User | null): boolean {
+  if (!user) return false;
+  return [
+    'ADMIN',
+    'PENGELOLA_KEUANGAN',
+    'KEPALA_KANWIL',
+    'KEPALA_BAGIAN',
+    'SEKRETARIS_KANWIL',
+  ].includes(user.role);
+}
+
+// ATK & Rumah Dinas (disatukan di kewenangan Pengelola Aset)
+export function canManageAtk(user: User | null): boolean {
+  if (!user) return false;
+  return user.role === 'ADMIN' || hasAssetAuthority(user, 'ATK');
+}
+
+export function canManageResidence(user: User | null): boolean {
+  if (!user) return false;
+  return user.role === 'ADMIN' || hasAssetAuthority(user, 'RUMAH_DINAS');
+}
+
+export function canAccessAtkOrResidence(user: User | null): boolean {
+  if (!user) return false;
+  return !['TAMU', 'PENGEMUDI', 'PENGELOLA_DINAS_LUAR', 'PENGELOLA_KEUANGAN'].includes(user.role);
 }
 
 export function canSubmitAvailability(user: User | null): boolean {
@@ -200,6 +249,9 @@ export function canAccessMenu(user: User | null, menu: MenuViewId): boolean {
   if (user.role === 'PENGELOLA_DINAS_LUAR') {
     return DINAS_LUAR_MANAGER_ALLOWED_MENUS.includes(menu);
   }
+  if (user.role === 'PENGELOLA_KEUANGAN') {
+    return FINANCE_MANAGER_ALLOWED_MENUS.includes(menu);
+  }
   switch (menu) {
     case 'ruang-pimpinan':
       return canAccessExecutiveSpace(user);
@@ -211,6 +263,10 @@ export function canAccessMenu(user: User | null, menu: MenuViewId): boolean {
       return canManageVehicles(user) || canManageEquipment(user);
     case 'kelola-driver':
       return canManageDrivers(user);
+    case 'pengelolaan-keuangan':
+      return canViewFinance(user);
+    case 'atk-rumah-dinas':
+      return canAccessAtkOrResidence(user);
     case 'pengaturan':
       return isAdmin(user);
     default:
