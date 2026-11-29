@@ -21,6 +21,7 @@ import {
   Moon,
   PackageCheck,
   PackagePlus,
+  Plane,
   RefreshCw,
   Search,
   Settings,
@@ -33,6 +34,7 @@ import { useNayaka } from '../../context/NayakaContext';
 import { MenuViewId, ROLE_LABELS } from '../../types/nayaka';
 import {
   canAccessMenu,
+  canApproveAvailability,
   canManageAtk,
   canManageResidence,
   isAgendaInUnitScope,
@@ -119,6 +121,13 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
         ).length
       : 0);
 
+  const pendingAttendanceCount = useMemo(() => {
+    if (!currentUser || !canAccessMenu(currentUser, 'manajemen-kehadiran')) return 0;
+    return data.availabilities.filter(
+      (av) => av.status === 'MENUNGGU' && canApproveAvailability(currentUser, av)
+    ).length;
+  }, [currentUser, data.availabilities]);
+
   const navItems: NavItem[] = useMemo(
     () => [
       { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, visible: canAccessMenu(currentUser, 'dashboard') },
@@ -129,7 +138,14 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
         visible: canAccessMenu(currentUser, 'ruang-pimpinan'),
         badge: pendingLeaderProposalsCount > 0 ? pendingLeaderProposalsCount : undefined,
       },
-      { id: 'kalender', label: 'Kalender & Ketersediaan', icon: CalendarDays, visible: canAccessMenu(currentUser, 'kalender') },
+      { id: 'kalender', label: 'Kalender Pimpinan', icon: CalendarDays, visible: canAccessMenu(currentUser, 'kalender') },
+      {
+        id: 'manajemen-kehadiran',
+        label: 'Manajemen Kehadiran',
+        icon: Plane,
+        visible: canAccessMenu(currentUser, 'manajemen-kehadiran'),
+        badge: pendingAttendanceCount > 0 ? pendingAttendanceCount : undefined,
+      },
       { id: 'analitik', label: 'Analitik Beban Waktu', icon: BarChart3, visible: canAccessMenu(currentUser, 'analitik') },
       {
         id: 'pengelolaan-keuangan',
@@ -180,7 +196,14 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
       },
       { id: 'pengaturan', label: 'Pengaturan & Panduan', icon: Settings, visible: canAccessMenu(currentUser, 'pengaturan') },
     ],
-    [currentUser, pendingAtkRumdinCount, pendingLeaderProposalsCount, pendingUsersCount, unreadNotificationsCount]
+    [
+      currentUser,
+      pendingAtkRumdinCount,
+      pendingAttendanceCount,
+      pendingLeaderProposalsCount,
+      pendingUsersCount,
+      unreadNotificationsCount,
+    ]
   );
 
   const visibleNavItems = navItems.filter((n) => n.visible);
@@ -585,6 +608,15 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                 ? [{ id: 'peminjaman' as MenuViewId, label: 'Pinjam', icon: Car }]
                 : canAccessMenu(currentUser, 'pengelolaan-keuangan')
                 ? [{ id: 'pengelolaan-keuangan' as MenuViewId, label: 'Keuangan', icon: Landmark }]
+                : canAccessMenu(currentUser, 'manajemen-kehadiran')
+                ? [
+                    {
+                      id: 'manajemen-kehadiran' as MenuViewId,
+                      label: 'Kehadiran',
+                      icon: Plane,
+                      badge: pendingAttendanceCount,
+                    },
+                  ]
                 : []),
               { id: 'notifikasi' as MenuViewId, label: 'Notif', icon: Bell, badge: unreadNotificationsCount },
             ].filter((tab) => canAccessMenu(currentUser, tab.id));

@@ -590,11 +590,12 @@ export const AvailabilityCalendarView: React.FC = () => {
       {/* Toolbar Filter & Segmented View Switcher */}
       <div className="flex flex-col justify-between gap-4 rounded-2xl border border-[#E5EAF1] bg-white p-5 lg:flex-row lg:items-center dark:border-slate-800 dark:bg-slate-900">
         <div>
-          <h2 className="font-display text-lg font-bold text-[#092653] dark:text-white">
-            Kalender Ketersediaan, Dinas Luar &amp; Cuti
-          </h2>
+          <h1 className="font-display text-xl font-bold text-[#092653] dark:text-white">
+            Manajemen Kehadiran
+          </h1>
           <p className="text-xs text-[#64748B] dark:text-slate-400">
-            Pantau kehadiran pimpinan, pegawai, &amp; pengemudi · {formatBulanTahunId(selectedMonth)}
+            Kelola jadwal ketersediaan, dinas luar, diklat, izin &amp; cuti pimpinan, pegawai, serta pengemudi ·{' '}
+            {formatBulanTahunId(selectedMonth)}
           </p>
         </div>
 

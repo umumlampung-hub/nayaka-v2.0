@@ -1,7 +1,11 @@
 import { ActionItem, Agenda, AssetAuthority, AvailabilityEntry, Loan, MenuViewId, User } from '../types/nayaka';
 
 export const GUEST_ALLOWED_MENUS: MenuViewId[] = ['dashboard', 'kalender', 'analitik'];
-export const DINAS_LUAR_MANAGER_ALLOWED_MENUS: MenuViewId[] = ['dashboard', 'kalender'];
+export const DINAS_LUAR_MANAGER_ALLOWED_MENUS: MenuViewId[] = [
+  'dashboard',
+  'kalender',
+  'manajemen-kehadiran',
+];
 export const FINANCE_MANAGER_ALLOWED_MENUS: MenuViewId[] = [
   'dashboard',
   'kalender',
@@ -241,6 +245,11 @@ export function canModifyAvailability(user: User | null, entry: AvailabilityEntr
   return (entry.createdBy === user.id || entry.userId === user.id) && entry.status === 'MENUNGGU';
 }
 
+export function canAccessAttendanceManagement(user: User | null): boolean {
+  if (!user) return false;
+  return user.role === 'ADMIN' || user.role === 'PENGELOLA_DINAS_LUAR';
+}
+
 export function canAccessMenu(user: User | null, menu: MenuViewId): boolean {
   if (!user) return false;
   if (user.role === 'TAMU') {
@@ -255,6 +264,8 @@ export function canAccessMenu(user: User | null, menu: MenuViewId): boolean {
   switch (menu) {
     case 'ruang-pimpinan':
       return canAccessExecutiveSpace(user);
+    case 'manajemen-kehadiran':
+      return canAccessAttendanceManagement(user);
     case 'rekam-agenda':
       return canCreateAgenda(user);
     case 'kelola-user':

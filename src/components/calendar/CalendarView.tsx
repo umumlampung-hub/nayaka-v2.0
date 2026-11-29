@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CalendarDays, ChevronLeft, ChevronRight, List, Plane, Plus } from 'lucide-react';
+import { CalendarDays, ChevronLeft, ChevronRight, List, Plus } from 'lucide-react';
 import { useNayaka } from '../../context/NayakaContext';
 import { Agenda, AgendaPriority } from '../../types/nayaka';
 import {
@@ -9,26 +9,17 @@ import {
   getMonthPrefix,
   todayWib,
 } from '../../utils/dateWib';
-import { canApproveAvailability, canCreateAgenda, isGuest } from '../../utils/rbac';
+import { canCreateAgenda } from '../../utils/rbac';
 import { ModalShell } from '../common/ModalShell';
 import { AgendaStatusLabel, PriorityLabel } from '../common/StatusBadge';
 import { paginateItems, TablePagination } from '../common/TablePagination';
 import { AgendaDetailModal } from '../agenda/AgendaDetailModal';
 import { RecordAgendaView } from '../agenda/RecordAgendaView';
-import { AvailabilityCalendarView } from './AvailabilityCalendarView';
 
 export const CalendarView: React.FC = () => {
   const { currentUser, data, globalSearch } = useNayaka();
   const today = todayWib();
 
-  const [workspaceTab, setWorkspaceTab] = useState<'AGENDA' | 'KETERSEDIAAN'>(() =>
-    currentUser?.role === 'PENGELOLA_DINAS_LUAR' ? 'KETERSEDIAAN' : 'AGENDA'
-  );
-  useEffect(() => {
-    if (currentUser?.role === 'PENGELOLA_DINAS_LUAR') {
-      setWorkspaceTab('KETERSEDIAAN');
-    }
-  }, [currentUser?.id, currentUser?.role]);
   const [viewMode, setViewMode] = useState<'GRID' | 'LIST'>('GRID');
   const [selectedMonth, setSelectedMonth] = useState(getMonthPrefix(today)); // YYYY-MM
   const [leaderFilter, setLeaderFilter] = useState<string>('ALL');
@@ -96,52 +87,8 @@ export const CalendarView: React.FC = () => {
     return 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300';
   };
 
-  const pendingAvailabilityCount = useMemo(() => {
-    if (!currentUser || isGuest(currentUser)) return 0;
-    return data.availabilities.filter(
-      (av) => av.status === 'MENUNGGU' && canApproveAvailability(currentUser, av)
-    ).length;
-  }, [currentUser, data.availabilities]);
-
   return (
     <div className="space-y-5">
-      {/* Switcher Workspace Kalender */}
-      <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-[#E5EAF1] bg-white p-2 dark:border-slate-800 dark:bg-slate-900">
-        <button
-          type="button"
-          onClick={() => setWorkspaceTab('AGENDA')}
-          className={`inline-flex h-10 items-center gap-2 whitespace-nowrap rounded-xl px-4 text-xs font-semibold transition-colors ${
-            workspaceTab === 'AGENDA'
-              ? 'bg-[#092653] text-white'
-              : 'text-slate-600 hover:bg-[#F3F5F9] dark:text-slate-300 dark:hover:bg-slate-800'
-          }`}
-        >
-          <CalendarDays className="h-4 w-4 text-[#D9AA43]" />
-          <span>1. Kalender Agenda Pimpinan</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setWorkspaceTab('KETERSEDIAAN')}
-          className={`inline-flex h-10 items-center gap-2 whitespace-nowrap rounded-xl px-4 text-xs font-semibold transition-colors ${
-            workspaceTab === 'KETERSEDIAAN'
-              ? 'bg-[#092653] text-white'
-              : 'text-slate-600 hover:bg-[#F3F5F9] dark:text-slate-300 dark:hover:bg-slate-800'
-          }`}
-        >
-          <Plane className="h-4 w-4 text-[#D9AA43]" />
-          <span>2. Ketersediaan, Dinas Luar &amp; Cuti</span>
-          {pendingAvailabilityCount > 0 && (
-            <span className="font-mono tabular-nums text-[11px] font-bold text-[#D9AA43]">
-              ({pendingAvailabilityCount})
-            </span>
-          )}
-        </button>
-      </div>
-
-      {workspaceTab === 'KETERSEDIAAN' ? (
-        <AvailabilityCalendarView />
-      ) : (
-        <>
       {/* Toolbar Kalender & Multi-Filter */}
       <div className="flex flex-col justify-between gap-4 rounded-2xl border border-[#E5EAF1] bg-white p-5 lg:flex-row lg:items-center dark:border-slate-800 dark:bg-slate-900">
         <div>
@@ -426,8 +373,6 @@ export const CalendarView: React.FC = () => {
           }}
         />
       </ModalShell>
-        </>
-      )}
     </div>
   );
 };

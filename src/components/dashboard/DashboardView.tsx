@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
+  ArrowUpRight,
   Briefcase,
   CalendarCheck,
   CalendarClock,
@@ -10,12 +11,14 @@ import {
   Car,
   ChevronLeft,
   ChevronRight,
+  Fuel,
   Landmark,
   MapPin,
   PackageCheck,
+  Plane,
 } from 'lucide-react';
 import { useNayaka } from '../../context/NayakaContext';
-import { AVAILABILITY_KIND_LABELS, Agenda, AgendaStatus } from '../../types/nayaka';
+import { Agenda, AgendaStatus, FUEL_TYPE_LABELS } from '../../types/nayaka';
 import { evaluateAgendaReadiness } from '../../utils/agendaReadiness';
 import { buildAllFleetReports } from '../../utils/fleetAnalytics';
 import {
@@ -43,6 +46,7 @@ import {
 import { ModalShell } from '../common/ModalShell';
 import { AgendaStatusLabel, PriorityLabel } from '../common/StatusBadge';
 import { AgendaDetailModal } from '../agenda/AgendaDetailModal';
+import { DashboardInsightsSection } from './DashboardInsightsSection';
 
 const RecordAgendaView = lazy(() =>
   import('../agenda/RecordAgendaView').then((m) => ({ default: m.RecordAgendaView }))
@@ -68,6 +72,7 @@ export const DashboardView: React.FC = () => {
   const [upcomingPage, setUpcomingPage] = useState(1);
   const [selectedAgenda, setSelectedAgenda] = useState<Agenda | null>(null);
   const [editingAgenda, setEditingAgenda] = useState<Agenda | null>(null);
+  const [fuelModalOpen, setFuelModalOpen] = useState(false);
 
   const isUnitLeader = currentUser?.role === 'KEPALA_BAGIAN';
   const currentUnit = useMemo(
@@ -211,19 +216,60 @@ export const DashboardView: React.FC = () => {
     (canManageVehicles(currentUser) ||
       ['ADMIN', 'KEPALA_KANWIL', 'SEKRETARIS_KANWIL'].includes(currentUser.role));
 
+  // Laporan armada & efisiensi BBM tersedia untuk seluruh peran di Dashboard
+  const allFleetReports = useMemo(
+    () =>
+      buildAllFleetReports(
+        data.vehicles,
+        data.fuelLogs,
+        data.maintenance,
+        data.loans,
+        data.handovers,
+        today
+      ),
+    [data.fuelLogs, data.handovers, data.loans, data.maintenance, data.vehicles, today]
+  );
+
+  const fleetFuelSummary = useMemo(() => {
+    const totalFuelLiter = Number(
+      allFleetReports.reduce((sum, r) => sum + r.totalFuelLiter, 0).toFixed(1)
+    );
+    const totalFuelCost = allFleetReports.reduce((sum, r) => sum + r.totalFuelCost, 0);
+    const totalFuelLogs = allFleetReports.reduce((sum, r) => sum + r.fuelLogsCount, 0);
+
+    const measuredDistance = allFleetReports.reduce((sum, r) => sum + r.measuredFuelDistanceKm, 0);
+    const measuredLiter = allFleetReports.reduce((sum, r) => sum + r.measuredConsumedLiter, 0);
+
+    const withEfficiency = allFleetReports.filter((r) => r.kmPerLiter !== null);
+    let avgKmPerLiter: number | null = null;
+    if (measuredDistance > 0 && measuredLiter > 0) {
+      avgKmPerLiter = Number((measuredDistance / measuredLiter).toFixed(2));
+    } else if (withEfficiency.length > 0) {
+      const avg =
+        withEfficiency.reduce((sum, r) => sum + (r.kmPerLiter || 0), 0) / withEfficiency.length;
+      avgKmPerLiter = Number(avg.toFixed(2));
+    }
+
+    const rankedVehicles = allFleetReports
+      .slice()
+      .sort((a, b) => (b.kmPerLiter ?? -1) - (a.kmPerLiter ?? -1));
+
+    return {
+      totalFuelLiter,
+      totalFuelCost,
+      totalFuelLogs,
+      avgKmPerLiter,
+      measuredVehicleCount: withEfficiency.length,
+      rankedVehicles,
+    };
+  }, [allFleetReports]);
+
   const fleetComplianceAlert = useMemo(() => {
     if (!showFleetComplianceBanner) return { totalAlerts: 0, serviceCount: 0, stnkCount: 0 };
-    const reports = buildAllFleetReports(
-      data.vehicles,
-      data.fuelLogs,
-      data.maintenance,
-      data.loans,
-      data.handovers
-    );
-    const serviceCount = reports.filter(
+    const serviceCount = allFleetReports.filter(
       (r) => r.serviceStatus === 'TERLAMBAT' || r.serviceStatus === 'MENDEKATI'
     ).length;
-    const stnkCount = reports.filter(
+    const stnkCount = allFleetReports.filter(
       (r) => r.stnkStatus === 'TERLAMBAT' || r.stnkStatus === 'SEGERA'
     ).length;
     return {
@@ -231,29 +277,12 @@ export const DashboardView: React.FC = () => {
       serviceCount,
       stnkCount,
     };
-  }, [
-    data.fuelLogs,
-    data.handovers,
-    data.loans,
-    data.maintenance,
-    data.vehicles,
-    showFleetComplianceBanner,
-  ]);
-
-  const todayAvailabilities = useMemo(
-    () =>
-      data.availabilities.filter(
-        (av) =>
-          av.status === 'DISETUJUI' &&
-          today >= av.tanggalMulai &&
-          today <= av.tanggalSelesai &&
-          (!isUnitLeader || av.unitId === currentUser?.unitId)
-      ),
-    [currentUser?.unitId, data.availabilities, isUnitLeader, today]
-  );
+  }, [allFleetReports, showFleetComplianceBanner]);
 
   const pendingAvailabilityCount = useMemo(() => {
-    if (!currentUser || isGuest(currentUser)) return 0;
+    if (!currentUser || isGuest(currentUser) || !canAccessMenu(currentUser, 'manajemen-kehadiran')) {
+      return 0;
+    }
     return data.availabilities.filter(
       (av) => av.status === 'MENUNGGU' && canApproveAvailability(currentUser, av)
     ).length;
@@ -340,11 +369,11 @@ export const DashboardView: React.FC = () => {
             {currentUser?.role === 'PENGELOLA_DINAS_LUAR' && (
               <button
                 type="button"
-                onClick={() => setActiveMenu('kalender')}
+                onClick={() => setActiveMenu('manajemen-kehadiran')}
                 className="inline-flex h-10 items-center gap-2 rounded-xl bg-[#D9AA43] px-4 text-xs font-bold text-[#092653] hover:bg-[#e4b855]"
               >
-                <CalendarDays className="h-4 w-4" />
-                <span>Kalender &amp; Ketersediaan</span>
+                <Plane className="h-4 w-4" />
+                <span>Manajemen Kehadiran</span>
               </button>
             )}
           </div>
@@ -435,37 +464,27 @@ export const DashboardView: React.FC = () => {
         </section>
       )}
 
-      {(todayAvailabilities.length > 0 || pendingAvailabilityCount > 0) && (
+      {pendingAvailabilityCount > 0 && canAccessMenu(currentUser, 'manajemen-kehadiran') && (
         <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E5EAF1] bg-white px-5 py-3.5 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200">
           <div className="flex items-start gap-3">
-            <CalendarDays className="mt-0.5 h-4 w-4 shrink-0 text-[#092653] dark:text-[#D9AA43]" />
-            <div className="space-y-0.5">
-              <p>
-                <strong className="text-[#092653] dark:text-white">
-                  Ketersediaan Personil Hari Ini ({todayAvailabilities.length} Dinas Luar / Cuti / Diklat):
-                </strong>{' '}
-                {todayAvailabilities.length === 0
-                  ? 'Semua personil tercatat hadir.'
-                  : todayAvailabilities
-                      .slice(0, 3)
-                      .map((av) => `${av.subjekNama} (${AVAILABILITY_KIND_LABELS[av.jenis] ?? av.jenis})`)
-                      .join(' · ')}
-                {todayAvailabilities.length > 3 ? ` · +${todayAvailabilities.length - 3} lainnya` : ''}
-                {pendingAvailabilityCount > 0 && (
-                  <span className="font-semibold text-amber-700 dark:text-amber-400">
-                    {' '}
-                    · {pendingAvailabilityCount} pengajuan menunggu persetujuan
-                  </span>
-                )}
-              </p>
-            </div>
+            <Plane className="mt-0.5 h-4 w-4 shrink-0 text-[#092653] dark:text-[#D9AA43]" />
+            <p>
+              <strong className="text-[#092653] dark:text-white">
+                Persetujuan Ketersediaan Personil:
+              </strong>{' '}
+              Terdapat{' '}
+              <span className="font-mono font-semibold tabular-nums text-amber-700 dark:text-amber-400">
+                {pendingAvailabilityCount}
+              </span>{' '}
+              pengajuan cuti, izin, atau dinas luar menunggu persetujuan di Manajemen Kehadiran.
+            </p>
           </div>
           <button
             type="button"
-            onClick={() => setActiveMenu('kalender')}
+            onClick={() => setActiveMenu('manajemen-kehadiran')}
             className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-[#092653] px-3.5 text-[11px] font-semibold text-[#092653] hover:bg-[#F3F5F9] dark:border-slate-700 dark:text-[#D9AA43] dark:hover:bg-slate-800"
           >
-            <span>Lihat Kalender Ketersediaan</span>
+            <span>Buka Manajemen Kehadiran</span>
             <ArrowRight className="h-3.5 w-3.5" />
           </button>
         </section>
@@ -683,9 +702,82 @@ export const DashboardView: React.FC = () => {
                 </ul>
               )}
             </div>
+
+            {/* Tingkat Efisiensi Penggunaan BBM (Klik untuk Modal Detail) */}
+            <div className="border-t border-[#E5EAF1] pt-3.5 dark:border-slate-800">
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <p className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <Fuel className="h-3.5 w-3.5 text-[#D9AA43]" />
+                  <span>Tingkat Efisiensi Penggunaan BBM</span>
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setFuelModalOpen(true)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#183D6B] hover:underline dark:text-[#D9AA43]"
+                >
+                  <span>Detail BBM</span>
+                  <ArrowUpRight className="h-3 w-3" />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setFuelModalOpen(true)}
+                className="w-full rounded-xl border border-[#E5EAF1] bg-[#F8FAFC] p-3 text-left transition-colors hover:border-[#092653]/40 hover:bg-[#F3F5F9] dark:border-slate-800 dark:bg-slate-800/50 dark:hover:border-[#D9AA43]/50"
+              >
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <p className="text-[10px] text-[#64748B] dark:text-slate-400">Rata-rata Armada</p>
+                    <p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-[#092653] dark:text-white">
+                      {fleetFuelSummary.avgKmPerLiter !== null
+                        ? `${fleetFuelSummary.avgKmPerLiter.toLocaleString('id-ID')} km/L`
+                        : 'N/A'}
+                    </p>
+                  </div>
+                  <div className="border-l border-[#E5EAF1] pl-2.5 dark:border-slate-700">
+                    <p className="text-[10px] text-[#64748B] dark:text-slate-400">Total Konsumsi</p>
+                    <p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-slate-800 dark:text-slate-100">
+                      {fleetFuelSummary.totalFuelLiter.toLocaleString('id-ID')} L
+                    </p>
+                  </div>
+                  <div className="border-l border-[#E5EAF1] pl-2.5 dark:border-slate-700">
+                    <p className="text-[10px] text-[#64748B] dark:text-slate-400">Total Biaya</p>
+                    <p className="mt-0.5 truncate font-mono text-sm font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                      {fleetFuelSummary.totalFuelCost >= 1_000_000
+                        ? `Rp ${(fleetFuelSummary.totalFuelCost / 1_000_000).toLocaleString('id-ID', { maximumFractionDigits: 1 })} Jt`
+                        : `Rp ${fleetFuelSummary.totalFuelCost.toLocaleString('id-ID')}`}
+                    </p>
+                  </div>
+                </div>
+              </button>
+
+              {fleetFuelSummary.rankedVehicles.some((r) => r.kmPerLiter !== null) && (
+                <ul className="mt-2.5 space-y-1.5 text-xs">
+                  {fleetFuelSummary.rankedVehicles
+                    .filter((r) => r.kmPerLiter !== null)
+                    .slice(0, 3)
+                    .map((r) => (
+                      <li
+                        key={r.vehicle.id}
+                        className="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300"
+                      >
+                        <span className="truncate">
+                          {r.vehicle.nama} ({r.vehicle.nopol})
+                        </span>
+                        <span className="shrink-0 font-mono font-semibold tabular-nums text-[#092653] dark:text-[#D9AA43]">
+                          {r.kmPerLiter?.toLocaleString('id-ID')} km/L
+                        </span>
+                      </li>
+                    ))}
+                </ul>
+              )}
+            </div>
           </div>
         </div>
       </section>
+
+      {/* Showcase Baru Dashboard: Cuti/Izin/DL & Plh/Plt, Penghunian Rumah Dinas, & Rencana vs Realisasi Belanja */}
+      <DashboardInsightsSection today={today} />
 
       {/* Agenda Mendatang H+1 s.d. H+7 (Paginasi 10 item per halaman) */}
       <section className="rounded-2xl border border-[#E5EAF1] bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
@@ -800,6 +892,164 @@ export const DashboardView: React.FC = () => {
             />
           </Suspense>
         )}
+      </ModalShell>
+      {/* Modal Detail Efisiensi Penggunaan BBM & Armada */}
+      <ModalShell
+        isOpen={fuelModalOpen}
+        onClose={() => setFuelModalOpen(false)}
+        title="Detail Efisiensi Penggunaan BBM Kendaraan"
+        subtitle={`Rata-rata armada: ${
+          fleetFuelSummary.avgKmPerLiter !== null
+            ? `${fleetFuelSummary.avgKmPerLiter.toLocaleString('id-ID')} km/L`
+            : 'Belum cukup data'
+        } · Total ${fleetFuelSummary.totalFuelLiter.toLocaleString('id-ID')} Liter (${fleetFuelSummary.totalFuelLogs} pengisian) · Akses seluruh peran`}
+        maxWidthClass="max-w-4xl"
+        footer={
+          <button
+            type="button"
+            onClick={() => setFuelModalOpen(false)}
+            className="h-9 rounded-xl bg-[#092653] px-4 text-xs font-semibold text-white hover:bg-[#183D6B]"
+          >
+            Tutup
+          </button>
+        }
+      >
+        <div className="space-y-5 text-xs">
+          <div className="grid grid-cols-1 divide-y divide-[#E5EAF1] rounded-xl border border-[#E5EAF1] bg-[#F8FAFC] sm:grid-cols-3 sm:divide-x sm:divide-y-0 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-800/40">
+            <div className="p-3.5">
+              <p className="text-[11px] text-[#64748B] dark:text-slate-400">Efisiensi Rata-rata Armada</p>
+              <p className="mt-1 font-mono text-xl font-bold tabular-nums text-[#092653] dark:text-white">
+                {fleetFuelSummary.avgKmPerLiter !== null
+                  ? `${fleetFuelSummary.avgKmPerLiter.toLocaleString('id-ID')} km/L`
+                  : 'Belum cukup data'}
+              </p>
+              <p className="mt-0.5 text-[11px] text-[#64748B] dark:text-slate-400">
+                Dari {fleetFuelSummary.measuredVehicleCount} kendaraan terukur
+              </p>
+            </div>
+            <div className="p-3.5">
+              <p className="text-[11px] text-[#64748B] dark:text-slate-400">Total Konsumsi BBM</p>
+              <p className="mt-1 font-mono text-xl font-bold tabular-nums text-slate-900 dark:text-white">
+                {fleetFuelSummary.totalFuelLiter.toLocaleString('id-ID')} Liter
+              </p>
+              <p className="mt-0.5 text-[11px] text-[#64748B] dark:text-slate-400">
+                {fleetFuelSummary.totalFuelLogs} catatan pengisian SPBU
+              </p>
+            </div>
+            <div className="p-3.5">
+              <p className="text-[11px] text-[#64748B] dark:text-slate-400">Total Biaya BBM</p>
+              <p className="mt-1 font-mono text-xl font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                Rp {fleetFuelSummary.totalFuelCost.toLocaleString('id-ID')}
+              </p>
+              <p className="mt-0.5 text-[11px] text-[#64748B] dark:text-slate-400">
+                Akumulasi seluruh armada
+              </p>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-xl border border-[#E5EAF1] dark:border-slate-800">
+            <table className="w-full min-w-[680px] text-left text-xs">
+              <thead className="bg-[#F8FAFC] dark:bg-slate-800/60">
+                <tr className="border-b border-[#E5EAF1] text-[#64748B] dark:border-slate-800">
+                  <th className="px-3.5 py-2.5 font-medium">Kendaraan Dinas</th>
+                  <th className="px-3.5 py-2.5 text-right font-medium">Efisiensi BBM</th>
+                  <th className="px-3.5 py-2.5 font-medium">Metode Hitung</th>
+                  <th className="px-3.5 py-2.5 text-right font-medium">Total Liter</th>
+                  <th className="px-3.5 py-2.5 text-right font-medium">Jarak Terukur</th>
+                  <th className="px-3.5 py-2.5 text-right font-medium">Total Biaya BBM</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E5EAF1] dark:divide-slate-800">
+                {fleetFuelSummary.rankedVehicles.map((r) => (
+                  <tr key={r.vehicle.id} className="odd:bg-white even:bg-[#F8FAFC]/60 dark:odd:bg-slate-900 dark:even:bg-slate-900/50">
+                    <td className="px-3.5 py-2.5">
+                      <p className="font-semibold text-slate-900 dark:text-white">{r.vehicle.nama}</p>
+                      <p className="font-mono text-[11px] text-[#64748B] dark:text-slate-400">
+                        {r.vehicle.nopol} · Odo {r.currentOdometerKm.toLocaleString('id-ID')} km
+                      </p>
+                    </td>
+                    <td className="px-3.5 py-2.5 text-right font-mono font-bold tabular-nums text-[#092653] dark:text-[#D9AA43]">
+                      {r.kmPerLiter !== null ? `${r.kmPerLiter.toLocaleString('id-ID')} km/L` : '-'}
+                    </td>
+                    <td className="px-3.5 py-2.5 text-[11px] text-[#64748B] dark:text-slate-400">
+                      {r.efficiencyMethod === 'ODOMETER_BBM'
+                        ? 'Odometer Pengisian BBM'
+                        : r.efficiencyMethod === 'ESTIMASI_TRIP'
+                        ? 'Estimasi Jarak Trip'
+                        : 'Menunggu >= 2 log BBM'}
+                    </td>
+                    <td className="px-3.5 py-2.5 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                      {r.totalFuelLiter.toLocaleString('id-ID')} L
+                    </td>
+                    <td className="px-3.5 py-2.5 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                      {(r.measuredFuelDistanceKm > 0
+                        ? r.measuredFuelDistanceKm
+                        : r.totalTripDistanceKm
+                      ).toLocaleString('id-ID')}{' '}
+                      km
+                    </td>
+                    <td className="px-3.5 py-2.5 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                      Rp {r.totalFuelCost.toLocaleString('id-ID')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {data.fuelLogs.length > 0 && (
+            <div>
+              <h4 className="mb-2 font-display text-sm font-bold text-[#092653] dark:text-white">
+                Catatan Pengisian BBM Terbaru
+              </h4>
+              <div className="overflow-x-auto rounded-xl border border-[#E5EAF1] dark:border-slate-800">
+                <table className="w-full min-w-[640px] text-left text-xs">
+                  <thead className="bg-[#F8FAFC] dark:bg-slate-800/60">
+                    <tr className="border-b border-[#E5EAF1] text-[#64748B] dark:border-slate-800">
+                      <th className="px-3 py-2 font-medium">Tanggal</th>
+                      <th className="px-3 py-2 font-medium">Kendaraan</th>
+                      <th className="px-3 py-2 font-medium">Jenis BBM &amp; SPBU</th>
+                      <th className="px-3 py-2 text-right font-medium">Odometer</th>
+                      <th className="px-3 py-2 text-right font-medium">Volume</th>
+                      <th className="px-3 py-2 text-right font-medium">Biaya</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E5EAF1] dark:divide-slate-800">
+                    {data.fuelLogs
+                      .slice()
+                      .sort((a, b) => `${b.tanggal}T${b.jam}`.localeCompare(`${a.tanggal}T${a.jam}`))
+                      .slice(0, 8)
+                      .map((f) => {
+                        const v = data.vehicles.find((veh) => veh.id === f.vehicleId);
+                        return (
+                          <tr key={f.id}>
+                            <td className="px-3 py-2 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                              {f.tanggal}
+                            </td>
+                            <td className="px-3 py-2 font-medium text-slate-900 dark:text-white">
+                              {v ? `${v.nama} (${v.nopol})` : f.vehicleId}
+                            </td>
+                            <td className="px-3 py-2 text-[#64748B] dark:text-slate-400">
+                              {FUEL_TYPE_LABELS[f.jenisBbm] ?? f.jenisBbm} · {f.spbu}
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                              {Number(f.odometerKm).toLocaleString('id-ID')} km
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                              {f.liter} L
+                            </td>
+                            <td className="px-3 py-2 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                              Rp {Number(f.nominalBiaya).toLocaleString('id-ID')}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
       </ModalShell>
     </div>
   );

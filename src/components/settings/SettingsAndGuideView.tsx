@@ -34,8 +34,9 @@ const TEST_CHECKLIST = [
   'Masuk sebagai Admin -> buka Kelola Data Driver -> tambah/edit driver baru.',
   'Buka Cetak Lembar & PDF -> periksa Kop Surat Kanwil DJPb Lampung, paginasi 20 baris, blok tanda tangan -> klik Ekspor PDF.',
   'Ubah tema Dark Mode & Light Mode di pojok kanan atas dan uji instalasi PWA ke layar utama HP.',
-  'Masuk sebagai Pengelola Keuangan -> pastikan hanya menu Dashboard, Kalender & Ketersediaan, Analitik Beban Waktu, dan Pengelolaan Keuangan yang tampil -> rekam Rencana & Realisasi Belanja Triwulanan.',
+  'Masuk sebagai Pengelola Keuangan -> pastikan hanya menu Dashboard, Kalender Pimpinan, Analitik Beban Waktu, dan Pengelolaan Keuangan yang tampil -> rekam Rencana & Realisasi Belanja Triwulanan.',
   'Masuk sebagai Pegawai -> buka menu ATK & Rumah Dinas -> ajukan permintaan ATK dan permohonan Rumah Dinas -> masuk sebagai Pengelola Aset (kewenangan ATK/Rumah Dinas/Semua) untuk memproses serah terima & periksa pengurangan stok otomatis.',
+  'Masuk sebagai Admin dan Pengelola Dinas Luar dan Cuti -> pastikan menu Manajemen Kehadiran tampil dan dapat diakses, sementara peran lain tidak dapat mengakses menu Manajemen Kehadiran.',
 ];
 
 export const SettingsAndGuideView: React.FC = () => {

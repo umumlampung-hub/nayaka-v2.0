@@ -480,6 +480,7 @@ export type MenuViewId =
   | 'dashboard'
   | 'ruang-pimpinan'
   | 'kalender'
+  | 'manajemen-kehadiran'
   | 'analitik'
   | 'peminjaman'
   | 'atk-rumah-dinas'

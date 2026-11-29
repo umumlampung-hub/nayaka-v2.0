@@ -13,6 +13,11 @@ const ExecutiveBriefView = lazy(() =>
 const CalendarView = lazy(() =>
   import('./components/calendar/CalendarView').then((m) => ({ default: m.CalendarView }))
 );
+const AvailabilityCalendarView = lazy(() =>
+  import('./components/calendar/AvailabilityCalendarView').then((m) => ({
+    default: m.AvailabilityCalendarView,
+  }))
+);
 const TimeAnalyticsView = lazy(() =>
   import('./components/analytics/TimeAnalyticsView').then((m) => ({ default: m.TimeAnalyticsView }))
 );
@@ -143,6 +148,8 @@ const NayakaRouter: React.FC = () => {
         return <ExecutiveBriefView />;
       case 'kalender':
         return <CalendarView />;
+      case 'manajemen-kehadiran':
+        return <AvailabilityCalendarView />;
       case 'analitik':
         return <TimeAnalyticsView />;
       case 'peminjaman':

@@ -2177,7 +2177,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             judul: `Pengajuan ${kindLabel} Pengemudi`,
             pesan: `${record.subjekNama} mengajukan ${kindLabel.toLowerCase()} (${record.tanggalMulai} s.d. ${record.tanggalSelesai}).`,
             tipe: 'SISTEM',
-            targetTab: 'kalender',
+            targetTab: 'dashboard',
             targetRecordId: record.id,
           });
         } else {
@@ -2195,7 +2195,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                 judul: `Pengajuan ${kindLabel} Pegawai`,
                 pesan: `${record.subjekNama} mengajukan ${kindLabel.toLowerCase()} (${record.tanggalMulai} s.d. ${record.tanggalSelesai}).`,
                 tipe: 'SISTEM',
-                targetTab: 'kalender',
+                targetTab: 'dashboard',
                 targetRecordId: record.id,
               });
             }
@@ -2205,7 +2205,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
               judul: `Pengajuan ${kindLabel} Baru`,
               pesan: `${record.subjekNama} mengajukan ${kindLabel.toLowerCase()} (${record.tanggalMulai} s.d. ${record.tanggalSelesai}).`,
               tipe: 'SISTEM',
-              targetTab: 'kalender',
+              targetTab: 'dashboard',
               targetRecordId: record.id,
             });
           }
@@ -2215,7 +2215,7 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           judul: `Pengajuan ${kindLabel} Baru`,
           pesan: `${record.subjekNama} mengajukan ${kindLabel.toLowerCase()} (${record.tanggalMulai} s.d. ${record.tanggalSelesai}).`,
           tipe: 'SISTEM',
-          targetTab: 'kalender',
+          targetTab: 'manajemen-kehadiran',
           targetRecordId: record.id,
         });
       }
@@ -2277,12 +2277,15 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
       const notifyUserId = updated.userId || updated.createdBy;
       if (notifyUserId && notifyUserId !== currentUser?.id) {
+        const notifyUserObj = data.users.find((u) => u.id === notifyUserId);
+        const canOpenAttendance =
+          notifyUserObj?.role === 'ADMIN' || notifyUserObj?.role === 'PENGELOLA_DINAS_LUAR';
         await createNotification({
           targetUserId: notifyUserId,
           judul: `Pengajuan ${kindLabel} ${decision === 'DISETUJUI' ? 'Disetujui' : 'Ditolak'}`,
           pesan: `${kindLabel} (${updated.tanggalMulai} s.d. ${updated.tanggalSelesai}): ${updated.catatanApproval}`,
           tipe: 'SISTEM',
-          targetTab: 'kalender',
+          targetTab: canOpenAttendance ? 'manajemen-kehadiran' : 'dashboard',
           targetRecordId: id,
         });
       }
