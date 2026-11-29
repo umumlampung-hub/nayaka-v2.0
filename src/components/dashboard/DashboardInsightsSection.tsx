@@ -13,9 +13,13 @@ import {
   AVAILABILITY_KIND_LABELS,
   BudgetPlan,
   BudgetRealization,
+  EXPENSE_CATEGORY_LABELS,
+  EXPENSE_CATEGORY_SHORT_LABELS,
+  ExpenseCategoryCode,
   QuarterNumber,
   RESIDENCE_GRADE_LABELS,
   ResidenceStatus,
+  resolveExpenseCategory,
 } from '../../types/nayaka';
 import { formatTanggalId } from '../../utils/dateWib';
 import { ModalShell } from '../common/ModalShell';
@@ -135,6 +139,12 @@ export const DashboardInsightsSection: React.FC<DashboardInsightsSectionProps> =
   const [selectedQuarter, setSelectedQuarter] = useState<QuarterNumber>(currentQuarter);
   const [selectedSemester, setSelectedSemester] = useState<1 | 2>(currentSemester);
   const [selectedUnitId, setSelectedUnitId] = useState<string>('ALL');
+
+  // Filter Card Pagu, Realisasi & Penyerapan Menurut Jenis Belanja (51, 52, 53) Triwulanan Akumulatif
+  const [expenseYear, setExpenseYear] = useState<number>(currentYear);
+  const [expenseQuarterCutoff, setExpenseQuarterCutoff] = useState<QuarterNumber>(currentQuarter);
+  const [expenseUnitId, setExpenseUnitId] = useState<string>('ALL');
+  const [expenseDetailJenis, setExpenseDetailJenis] = useState<ExpenseCategoryCode | null>(null);
 
   // 1. Pegawai Cuti / Izin / Dinas Luar & Plh / Plt Hari Berjalan
   const todayAbsences = useMemo(() => {
@@ -359,6 +369,122 @@ export const DashboardInsightsSection: React.FC<DashboardInsightsSectionProps> =
     selectedSemester,
     selectedYear,
   ]);
+
+  // 4. Pagu, Realisasi Anggaran & Tingkat Penyerapan Menurut Jenis Belanja (51, 52, 53) Triwulanan Akumulatif
+  const expenseTypeSummary = useMemo(() => {
+    const unitScope = expenseUnitId === 'ALL' ? null : expenseUnitId;
+    const planMap = new Map<string, BudgetPlan>();
+    data.budgetPlans.forEach((p) => {
+      planMap.set(p.id, p);
+    });
+
+    const scopedPlans = data.budgetPlans.filter(
+      (p) => p.tahunAnggaran === expenseYear && (!unitScope || p.unitId === unitScope)
+    );
+    const scopedRealizations = data.budgetRealizations.filter(
+      (r) => r.tahunAnggaran === expenseYear && (!unitScope || r.unitId === unitScope)
+    );
+
+    const categories: ExpenseCategoryCode[] = ['51', '52', '53'];
+    const rows = categories.map((code) => {
+      const catPlans = scopedPlans.filter(
+        (p) => resolveExpenseCategory(p.jenisBelanja, p.kodeAkun) === code
+      );
+      const catReals = scopedRealizations.filter((r) => {
+        if (!r.planId) return false;
+        const linked = planMap.get(r.planId);
+        if (!linked) return false;
+        return resolveExpenseCategory(linked.jenisBelanja, linked.kodeAkun) === code;
+      });
+
+      const pagu = catPlans.reduce((sum, p) => sum + getPlanTotalValue(p), 0);
+
+      const renQ1 = catPlans.reduce((s, p) => s + (Number(p.rencanaQ1) || 0), 0);
+      const renQ2 = catPlans.reduce((s, p) => s + (Number(p.rencanaQ2) || 0), 0);
+      const renQ3 = catPlans.reduce((s, p) => s + (Number(p.rencanaQ3) || 0), 0);
+      const renQ4 = catPlans.reduce((s, p) => s + (Number(p.rencanaQ4) || 0), 0);
+
+      const planCum: Record<QuarterNumber, number> = {
+        1: renQ1,
+        2: renQ1 + renQ2,
+        3: renQ1 + renQ2 + renQ3,
+        4: renQ1 + renQ2 + renQ3 + renQ4,
+      };
+
+      const realPerQ: Record<QuarterNumber, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
+      catReals.forEach((r) => {
+        const q = getRealizationQuarter(r);
+        realPerQ[q] += Number(r.nominal) || 0;
+      });
+
+      const realCum: Record<QuarterNumber, number> = {
+        1: realPerQ[1],
+        2: realPerQ[1] + realPerQ[2],
+        3: realPerQ[1] + realPerQ[2] + realPerQ[3],
+        4: realPerQ[1] + realPerQ[2] + realPerQ[3] + realPerQ[4],
+      };
+
+      const pctCum: Record<QuarterNumber, number> = {
+        1: pagu > 0 ? Math.round((realCum[1] / pagu) * 1000) / 10 : 0,
+        2: pagu > 0 ? Math.round((realCum[2] / pagu) * 1000) / 10 : 0,
+        3: pagu > 0 ? Math.round((realCum[3] / pagu) * 1000) / 10 : 0,
+        4: pagu > 0 ? Math.round((realCum[4] / pagu) * 1000) / 10 : 0,
+      };
+
+      return {
+        code,
+        label: EXPENSE_CATEGORY_LABELS[code],
+        shortLabel: EXPENSE_CATEGORY_SHORT_LABELS[code],
+        pagu,
+        planCum,
+        realPerQ,
+        realCum,
+        pctCum,
+        cutoffReal: realCum[expenseQuarterCutoff],
+        cutoffPct: pctCum[expenseQuarterCutoff],
+        sisaPagu: Math.max(0, pagu - realCum[expenseQuarterCutoff]),
+        plans: catPlans,
+        realizations: catReals,
+      };
+    });
+
+    const unlinkedRealizationTotal = scopedRealizations
+      .filter((r) => !r.planId || !planMap.has(r.planId))
+      .filter((r) => getRealizationQuarter(r) <= expenseQuarterCutoff)
+      .reduce((sum, r) => sum + (Number(r.nominal) || 0), 0);
+
+    const totalPagu = rows.reduce((s, r) => s + r.pagu, 0);
+    const totalRealCum: Record<QuarterNumber, number> = {
+      1: rows.reduce((s, r) => s + r.realCum[1], 0),
+      2: rows.reduce((s, r) => s + r.realCum[2], 0),
+      3: rows.reduce((s, r) => s + r.realCum[3], 0),
+      4: rows.reduce((s, r) => s + r.realCum[4], 0),
+    };
+    const totalPctCum: Record<QuarterNumber, number> = {
+      1: totalPagu > 0 ? Math.round((totalRealCum[1] / totalPagu) * 1000) / 10 : 0,
+      2: totalPagu > 0 ? Math.round((totalRealCum[2] / totalPagu) * 1000) / 10 : 0,
+      3: totalPagu > 0 ? Math.round((totalRealCum[3] / totalPagu) * 1000) / 10 : 0,
+      4: totalPagu > 0 ? Math.round((totalRealCum[4] / totalPagu) * 1000) / 10 : 0,
+    };
+
+    return {
+      rows,
+      totalPagu,
+      totalRealCum,
+      totalPctCum,
+      cutoffReal: totalRealCum[expenseQuarterCutoff],
+      cutoffPct: totalPctCum[expenseQuarterCutoff],
+      unlinkedRealizationTotal,
+    };
+  }, [data.budgetPlans, data.budgetRealizations, expenseQuarterCutoff, expenseUnitId, expenseYear]);
+
+  const activeExpenseRow = useMemo(
+    () =>
+      expenseDetailJenis
+        ? expenseTypeSummary.rows.find((row) => row.code === expenseDetailJenis) || null
+        : null,
+    [expenseDetailJenis, expenseTypeSummary.rows]
+  );
 
   return (
     <div className="space-y-6">
@@ -879,6 +1005,227 @@ export const DashboardInsightsSection: React.FC<DashboardInsightsSectionProps> =
         </div>
       </section>
 
+      {/* 4. Card Pagu, Realisasi Anggaran & Tingkat Penyerapan Menurut Jenis Belanja (51, 52, 53) Triwulanan Akumulatif */}
+      <section className="rounded-2xl border border-[#E5EAF1] bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-col justify-between gap-4 border-b border-[#E5EAF1] pb-4 xl:flex-row xl:items-center dark:border-slate-800">
+          <div>
+            <h2 className="font-display text-base font-bold text-[#092653] dark:text-white">
+              Pagu, Realisasi &amp; Penyerapan Menurut Jenis Belanja (51, 52, 53)
+            </h2>
+            <p className="mt-0.5 text-xs text-[#64748B] dark:text-slate-400">
+              Akumulatif triwulanan s.d. TW {expenseQuarterCutoff} TA {expenseYear} ·{' '}
+              {expenseUnitId === 'ALL'
+                ? 'Seluruh Bagian / Bidang'
+                : workUnits.find((u) => u.id === expenseUnitId)?.nama || 'Unit Kerja'}{' '}
+              · Klik jenis belanja untuk rincian program &amp; SP2D
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Segmented Cumulative Quarter Selector */}
+            <div className="flex flex-wrap rounded-xl bg-[#F3F5F9] p-1 dark:bg-slate-800">
+              {([1, 2, 3, 4] as QuarterNumber[]).map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  onClick={() => setExpenseQuarterCutoff(q)}
+                  className={`whitespace-nowrap shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    expenseQuarterCutoff === q
+                      ? 'bg-[#092653] text-white'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                  }`}
+                >
+                  {q === 1 ? 's.d. TW I' : q === 2 ? 's.d. TW II' : q === 3 ? 's.d. TW III' : 's.d. TW IV'}
+                </button>
+              ))}
+            </div>
+
+            <select
+              value={expenseYear}
+              onChange={(e) => setExpenseYear(Number(e.target.value))}
+              aria-label="Pilih tahun anggaran jenis belanja"
+              className="h-9 rounded-xl border border-[#E5EAF1] bg-white px-3 font-mono text-xs font-semibold text-[#092653] dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+            >
+              {availableYears.map((yr) => (
+                <option key={yr} value={yr}>
+                  TA {yr}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={expenseUnitId}
+              onChange={(e) => setExpenseUnitId(e.target.value)}
+              aria-label="Filter unit kerja jenis belanja"
+              className="h-9 max-w-[220px] rounded-xl border border-[#E5EAF1] bg-white px-3 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
+              <option value="ALL">Semua Bagian / Bidang</option>
+              {workUnits.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.kode} · {u.nama}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {/* 3 Ringkasan Jenis Belanja (51, 52, 53) dalam 1 Container Hairline */}
+        <div className="mt-4 grid grid-cols-1 divide-y divide-[#E5EAF1] rounded-xl border border-[#E5EAF1] bg-[#F8FAFC] md:grid-cols-3 md:divide-x md:divide-y-0 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-800/40">
+          {expenseTypeSummary.rows.map((row) => (
+            <button
+              key={row.code}
+              type="button"
+              onClick={() => setExpenseDetailJenis(row.code)}
+              className="p-4 text-left transition-colors hover:bg-[#F3F5F9] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#092653] dark:hover:bg-slate-800/70"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-bold text-[#092653] dark:text-white">{row.label}</p>
+                <span className="font-mono text-xs font-bold tabular-nums text-[#183D6B] dark:text-[#D9AA43]">
+                  {row.cutoffPct}%
+                </span>
+              </div>
+
+              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#E5EAF1] dark:bg-slate-700">
+                <div
+                  className="h-full rounded-full bg-[#092653] dark:bg-[#D9AA43]"
+                  style={{ width: `${Math.min(100, Math.max(0, row.cutoffPct))}%` }}
+                />
+              </div>
+
+              <div className="mt-3 grid grid-cols-2 gap-3">
+                <div>
+                  <p className="text-[11px] text-[#64748B] dark:text-slate-400">Pagu TA {expenseYear}</p>
+                  <p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-slate-900 dark:text-white">
+                    {formatCompactRupiah(row.pagu)}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11px] text-[#64748B] dark:text-slate-400">
+                    Realisasi s.d. TW {expenseQuarterCutoff}
+                  </p>
+                  <p className="mt-0.5 font-mono text-sm font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                    {formatCompactRupiah(row.cutoffReal)}
+                  </p>
+                </div>
+              </div>
+            </button>
+          ))}
+        </div>
+
+        {/* Matriks Triwulanan Akumulatif 51, 52, 53 */}
+        <div className="mt-4 overflow-x-auto">
+          <table className="w-full min-w-[920px] text-left text-xs">
+            <thead>
+              <tr className="border-b border-[#E5EAF1] text-[#64748B] dark:border-slate-800 dark:text-slate-400">
+                <th className="py-2.5 pr-4 font-medium">Jenis Belanja</th>
+                <th className="px-2 py-2.5 text-right font-medium">Pagu TA {expenseYear}</th>
+                {([1, 2, 3, 4] as QuarterNumber[]).map((q) => (
+                  <th
+                    key={q}
+                    className={`px-2 py-2.5 text-right font-medium ${
+                      q === expenseQuarterCutoff ? 'text-[#092653] dark:text-[#D9AA43]' : ''
+                    }`}
+                  >
+                    {q === 1 ? 's.d. TW I' : q === 2 ? 's.d. TW II' : q === 3 ? 's.d. TW III' : 's.d. TW IV'}
+                  </th>
+                ))}
+                <th className="py-2.5 pl-3 text-right font-medium">
+                  Penyerapan s.d. TW {expenseQuarterCutoff}
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#E5EAF1] dark:divide-slate-800">
+              {expenseTypeSummary.rows.map((row) => (
+                <tr
+                  key={row.code}
+                  onClick={() => setExpenseDetailJenis(row.code)}
+                  className="cursor-pointer transition-colors odd:bg-white even:bg-[#F8FAFC] hover:bg-[#EEF2F8] dark:odd:bg-slate-900 dark:even:bg-slate-900/60 dark:hover:bg-slate-800"
+                >
+                  <td className="py-3 pr-4">
+                    <p className="font-semibold text-[#092653] dark:text-white">{row.label}</p>
+                    <p className="text-[11px] text-[#64748B] dark:text-slate-400">
+                      {row.plans.length} program · {row.realizations.length} dokumen SP2D
+                    </p>
+                  </td>
+                  <td className="px-2 py-3 text-right font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                    {formatRupiah(row.pagu)}
+                  </td>
+                  {([1, 2, 3, 4] as QuarterNumber[]).map((q) => {
+                    const isCutoff = q === expenseQuarterCutoff;
+                    return (
+                      <td
+                        key={q}
+                        className={`px-2 py-3 text-right font-mono tabular-nums ${
+                          isCutoff ? 'bg-[#092653]/[0.04] dark:bg-slate-800/70' : ''
+                        }`}
+                      >
+                        <p className="font-semibold text-emerald-700 dark:text-emerald-400">
+                          {formatRupiah(row.realCum[q])}
+                        </p>
+                        <p className="text-[11px] text-[#64748B] dark:text-slate-400">
+                          Serapan {row.pctCum[q]}%
+                        </p>
+                      </td>
+                    );
+                  })}
+                  <td className="py-3 pl-3 text-right">
+                    <div className="inline-flex items-center justify-end gap-2">
+                      <div className="hidden h-1.5 w-16 overflow-hidden rounded-full bg-[#E5EAF1] sm:block dark:bg-slate-700">
+                        <div
+                          className="h-full rounded-full bg-[#092653] dark:bg-[#D9AA43]"
+                          style={{ width: `${Math.min(100, Math.max(0, row.cutoffPct))}%` }}
+                        />
+                      </div>
+                      <span className="font-mono font-bold tabular-nums text-[#092653] dark:text-[#D9AA43]">
+                        {row.cutoffPct}%
+                      </span>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr className="border-t-2 border-[#092653]/20 bg-[#F8FAFC] font-semibold dark:border-slate-700 dark:bg-slate-800/80">
+                <td className="py-3 pr-4 text-[#092653] dark:text-white">
+                  Total Jenis Belanja (51 + 52 + 53)
+                </td>
+                <td className="px-2 py-3 text-right font-mono tabular-nums text-[#092653] dark:text-white">
+                  {formatRupiah(expenseTypeSummary.totalPagu)}
+                </td>
+                {([1, 2, 3, 4] as QuarterNumber[]).map((q) => (
+                  <td
+                    key={q}
+                    className={`px-2 py-3 text-right font-mono tabular-nums ${
+                      q === expenseQuarterCutoff ? 'bg-[#092653]/[0.04] dark:bg-slate-800' : ''
+                    }`}
+                  >
+                    <p className="text-emerald-700 dark:text-emerald-400">
+                      {formatRupiah(expenseTypeSummary.totalRealCum[q])}
+                    </p>
+                    <p className="text-[11px] font-normal text-[#64748B] dark:text-slate-400">
+                      Serapan {expenseTypeSummary.totalPctCum[q]}%
+                    </p>
+                  </td>
+                ))}
+                <td className="py-3 pl-3 text-right font-mono font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                  {expenseTypeSummary.cutoffPct}%
+                </td>
+              </tr>
+            </tfoot>
+          </table>
+
+          {expenseTypeSummary.unlinkedRealizationTotal > 0 && (
+            <p className="mt-2.5 text-[11px] text-[#64748B] dark:text-slate-400">
+              Catatan: Terdapat realisasi umum s.d. TW {expenseQuarterCutoff} sebesar{' '}
+              <span className="font-mono font-semibold tabular-nums text-slate-700 dark:text-slate-200">
+                {formatRupiah(expenseTypeSummary.unlinkedRealizationTotal)}
+              </span>{' '}
+              yang belum ditautkan ke Program / Pagu tertentu.
+            </p>
+          )}
+        </div>
+      </section>
+
       {/* POP-UP MODAL 1: Detail Cuti / Izin / Dinas Luar & Plh / Plt Hari Berjalan */}
       <ModalShell
         isOpen={availabilityModalOpen}
@@ -1290,6 +1637,168 @@ export const DashboardInsightsSection: React.FC<DashboardInsightsSectionProps> =
             </div>
           )}
         </div>
+      </ModalShell>
+
+      {/* POP-UP MODAL 4: Detail Pagu & Realisasi Menurut Jenis Belanja (51 / 52 / 53) */}
+      <ModalShell
+        isOpen={Boolean(activeExpenseRow)}
+        onClose={() => setExpenseDetailJenis(null)}
+        title={activeExpenseRow ? `Rincian ${activeExpenseRow.label}` : 'Rincian Jenis Belanja'}
+        subtitle={`Akumulatif s.d. TW ${expenseQuarterCutoff} TA ${expenseYear} · ${
+          expenseUnitId === 'ALL'
+            ? 'Seluruh Bagian / Bidang'
+            : workUnits.find((u) => u.id === expenseUnitId)?.nama || 'Unit Kerja'
+        } · Akses seluruh peran`}
+        maxWidthClass="max-w-4xl"
+        footer={
+          <button
+            type="button"
+            onClick={() => setExpenseDetailJenis(null)}
+            className="h-9 rounded-xl bg-[#092653] px-4 text-xs font-semibold text-white hover:bg-[#183D6B]"
+          >
+            Tutup
+          </button>
+        }
+      >
+        {activeExpenseRow && (
+          <div className="space-y-5 text-xs">
+            <div className="grid grid-cols-1 divide-y divide-[#E5EAF1] rounded-xl border border-[#E5EAF1] bg-[#F8FAFC] sm:grid-cols-3 sm:divide-x sm:divide-y-0 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-800/40">
+              <div className="p-3.5">
+                <p className="text-[11px] text-[#64748B] dark:text-slate-400">Pagu TA {expenseYear}</p>
+                <p className="mt-1 font-mono text-lg font-bold tabular-nums text-[#092653] dark:text-white">
+                  {formatRupiah(activeExpenseRow.pagu)}
+                </p>
+              </div>
+              <div className="p-3.5">
+                <p className="text-[11px] text-[#64748B] dark:text-slate-400">
+                  Realisasi Akumulatif s.d. TW {expenseQuarterCutoff}
+                </p>
+                <p className="mt-1 font-mono text-lg font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                  {formatRupiah(activeExpenseRow.cutoffReal)}
+                </p>
+              </div>
+              <div className="p-3.5">
+                <p className="text-[11px] text-[#64748B] dark:text-slate-400">Tingkat Penyerapan</p>
+                <p className="mt-1 font-mono text-lg font-bold tabular-nums text-[#183D6B] dark:text-[#D9AA43]">
+                  {activeExpenseRow.cutoffPct}%
+                </p>
+              </div>
+            </div>
+
+            <div>
+              <h4 className="mb-2 font-display text-sm font-bold text-[#092653] dark:text-white">
+                Program &amp; Pagu {activeExpenseRow.shortLabel} ({activeExpenseRow.plans.length})
+              </h4>
+              {activeExpenseRow.plans.length === 0 ? (
+                <p className="rounded-xl border border-[#E5EAF1] bg-[#F8FAFC] p-4 text-center text-[#64748B] dark:border-slate-800 dark:bg-slate-800/40">
+                  Belum ada program/pagu untuk jenis belanja {activeExpenseRow.code}.
+                </p>
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-[#E5EAF1] dark:border-slate-800">
+                  <table className="w-full min-w-[640px] text-left text-xs">
+                    <thead className="bg-[#F8FAFC] dark:bg-slate-800/60">
+                      <tr className="border-b border-[#E5EAF1] text-[#64748B] dark:border-slate-800">
+                        <th className="px-3 py-2 font-medium">Unit &amp; Kode Akun</th>
+                        <th className="px-3 py-2 font-medium">Nama Program / Komponen</th>
+                        <th className="px-3 py-2 text-right font-medium">Pagu Tahunan</th>
+                        <th className="px-3 py-2 text-right font-medium">
+                          Realisasi s.d. TW {expenseQuarterCutoff}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E5EAF1] dark:divide-slate-800">
+                      {activeExpenseRow.plans.map((p) => {
+                        const unit = data.units.find((u) => u.id === p.unitId);
+                        const linkedReal = activeExpenseRow.realizations
+                          .filter(
+                            (r) =>
+                              r.planId === p.id &&
+                              getRealizationQuarter(r) <= expenseQuarterCutoff
+                          )
+                          .reduce((s, r) => s + (Number(r.nominal) || 0), 0);
+                        return (
+                          <tr key={p.id}>
+                            <td className="px-3 py-2.5">
+                              <p className="font-semibold text-slate-900 dark:text-white">
+                                {unit?.kode ?? '-'}
+                              </p>
+                              <p className="font-mono text-[11px] text-[#64748B] dark:text-slate-400">
+                                {p.kodeAkun || '-'}
+                              </p>
+                            </td>
+                            <td className="px-3 py-2.5 text-slate-800 dark:text-slate-200">
+                              {p.namaProgram}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                              {formatRupiah(getPlanTotalValue(p))}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+                              {formatRupiah(linkedReal)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            <div>
+              <h4 className="mb-2 font-display text-sm font-bold text-[#092653] dark:text-white">
+                Transaksi Realisasi s.d. TW {expenseQuarterCutoff}
+              </h4>
+              {activeExpenseRow.realizations.filter(
+                (r) => getRealizationQuarter(r) <= expenseQuarterCutoff
+              ).length === 0 ? (
+                <p className="rounded-xl border border-[#E5EAF1] bg-[#F8FAFC] p-4 text-center text-[#64748B] dark:border-slate-800 dark:bg-slate-800/40">
+                  Belum ada realisasi belanja s.d. TW {expenseQuarterCutoff}.
+                </p>
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-[#E5EAF1] dark:border-slate-800">
+                  <table className="w-full min-w-[640px] text-left text-xs">
+                    <thead className="bg-[#F8FAFC] dark:bg-slate-800/60">
+                      <tr className="border-b border-[#E5EAF1] text-[#64748B] dark:border-slate-800">
+                        <th className="px-3 py-2 font-medium">Tanggal &amp; TW</th>
+                        <th className="px-3 py-2 font-medium">No. SP2D</th>
+                        <th className="px-3 py-2 font-medium">Uraian &amp; Unit</th>
+                        <th className="px-3 py-2 text-right font-medium">Nominal</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E5EAF1] dark:divide-slate-800">
+                      {activeExpenseRow.realizations
+                        .filter((r) => getRealizationQuarter(r) <= expenseQuarterCutoff)
+                        .slice()
+                        .sort((a, b) => String(b.tanggal || '').localeCompare(String(a.tanggal || '')))
+                        .map((r) => {
+                          const unit = data.units.find((u) => u.id === r.unitId);
+                          return (
+                            <tr key={r.id}>
+                              <td className="px-3 py-2.5 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                                {r.tanggal} · TW {getRealizationQuarter(r)}
+                              </td>
+                              <td className="px-3 py-2.5 font-mono text-[11px] font-semibold text-[#092653] dark:text-white">
+                                {r.nomorDokumen || '-'}
+                              </td>
+                              <td className="px-3 py-2.5">
+                                <p className="font-medium text-slate-900 dark:text-white">{r.uraian}</p>
+                                <p className="text-[11px] text-[#64748B] dark:text-slate-400">
+                                  {unit?.nama ?? '-'}
+                                </p>
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-mono font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+                                {formatRupiah(r.nominal)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </ModalShell>
     </div>
   );

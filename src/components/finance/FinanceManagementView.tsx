@@ -12,7 +12,14 @@ import {
   Wallet,
 } from 'lucide-react';
 import { useNayaka } from '../../context/NayakaContext';
-import { BudgetPlan, BudgetRealization, QuarterNumber } from '../../types/nayaka';
+import {
+  BudgetPlan,
+  BudgetRealization,
+  EXPENSE_CATEGORY_LABELS,
+  ExpenseCategoryCode,
+  QuarterNumber,
+  resolveExpenseCategory,
+} from '../../types/nayaka';
 import { formatTanggalId, todayWib } from '../../utils/dateWib';
 import { canManageFinance } from '../../utils/rbac';
 import { ModalShell } from '../common/ModalShell';
@@ -67,6 +74,7 @@ export const FinanceManagementView: React.FC = () => {
   const [editingPlan, setEditingPlan] = useState<BudgetPlan | null>(null);
   const [pYear, setPYear] = useState<number>(currentYear);
   const [pUnitId, setPUnitId] = useState<string>('unit-umum');
+  const [pJenisBelanja, setPJenisBelanja] = useState<ExpenseCategoryCode>('52');
   const [pKodeAkun, setPKodeAkun] = useState<string>('');
   const [pNamaProgram, setPNamaProgram] = useState<string>('');
   const [pPaguTotal, setPPaguTotal] = useState<number>(0);
@@ -204,9 +212,12 @@ export const FinanceManagementView: React.FC = () => {
       if (unitFilter !== 'ALL' && p.unitId !== unitFilter) return false;
       if (!q) return true;
       const unitName = data.units.find((u) => u.id === p.unitId)?.nama.toLowerCase() || '';
+      const jenis = resolveExpenseCategory(p.jenisBelanja, p.kodeAkun);
+      const jenisLabel = EXPENSE_CATEGORY_LABELS[jenis].toLowerCase();
       return (
         p.namaProgram.toLowerCase().includes(q) ||
         p.kodeAkun.toLowerCase().includes(q) ||
+        jenisLabel.includes(q) ||
         unitName.includes(q)
       );
     });
@@ -237,6 +248,7 @@ export const FinanceManagementView: React.FC = () => {
     setEditingPlan(null);
     setPYear(selectedYear);
     setPUnitId(unitFilter !== 'ALL' ? unitFilter : activeUnits[0]?.id || 'unit-umum');
+    setPJenisBelanja('52');
     setPKodeAkun('');
     setPNamaProgram('');
     setPPaguTotal(0);
@@ -253,6 +265,7 @@ export const FinanceManagementView: React.FC = () => {
     setEditingPlan(plan);
     setPYear(plan.tahunAnggaran);
     setPUnitId(plan.unitId);
+    setPJenisBelanja(resolveExpenseCategory(plan.jenisBelanja, plan.kodeAkun));
     setPKodeAkun(plan.kodeAkun);
     setPNamaProgram(plan.namaProgram);
     setPPaguTotal(plan.paguTotal);
@@ -278,6 +291,7 @@ export const FinanceManagementView: React.FC = () => {
         id: editingPlan?.id,
         tahunAnggaran: Number(pYear) || selectedYear,
         unitId: pUnitId,
+        jenisBelanja: pJenisBelanja,
         kodeAkun: pKodeAkun.trim() || '-',
         namaProgram: pNamaProgram.trim(),
         paguTotal: Number(pPaguTotal) || 0,
@@ -358,6 +372,15 @@ export const FinanceManagementView: React.FC = () => {
   };
 
   const planQuarterSum = (Number(pQ1) || 0) + (Number(pQ2) || 0) + (Number(pQ3) || 0) + (Number(pQ4) || 0);
+
+  const selectedLinkedPlan = useMemo(
+    () => (rPlanId ? data.budgetPlans.find((p) => p.id === rPlanId) || null : null),
+    [data.budgetPlans, rPlanId]
+  );
+
+  const selectedLinkedPlanJenis = selectedLinkedPlan
+    ? resolveExpenseCategory(selectedLinkedPlan.jenisBelanja, selectedLinkedPlan.kodeAkun)
+    : null;
 
   return (
     <div className="space-y-6">
@@ -732,12 +755,14 @@ export const FinanceManagementView: React.FC = () => {
                 <tbody className="divide-y divide-[#E5EAF1] dark:divide-slate-800">
                   {pagedPlans.map((plan) => {
                     const unit = data.units.find((u) => u.id === plan.unitId);
+                    const jenisCode = resolveExpenseCategory(plan.jenisBelanja, plan.kodeAkun);
                     return (
                       <tr key={plan.id}>
                         <td className="py-3 pr-3">
                           <p className="font-semibold text-[#092653] dark:text-white">{plan.namaProgram}</p>
                           <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                            {unit?.nama || plan.unitId} · Akun {plan.kodeAkun || '-'}
+                            {unit?.nama || plan.unitId} · {EXPENSE_CATEGORY_LABELS[jenisCode]} · Akun{' '}
+                            <span className="font-mono">{plan.kodeAkun || '-'}</span>
                           </p>
                           {plan.catatan && (
                             <p className="mt-0.5 text-[11px] text-slate-400">{plan.catatan}</p>
@@ -839,7 +864,11 @@ export const FinanceManagementView: React.FC = () => {
                         <td className="py-3 pr-3">
                           <p className="font-semibold text-slate-900 dark:text-white">{unit?.nama || real.unitId}</p>
                           {linkedPlan && (
-                            <p className="text-[11px] text-slate-500 dark:text-slate-400">{linkedPlan.namaProgram}</p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {linkedPlan.namaProgram} ·{' '}
+                              {EXPENSE_CATEGORY_LABELS[resolveExpenseCategory(linkedPlan.jenisBelanja, linkedPlan.kodeAkun)]}{' '}
+                              · Akun <span className="font-mono">{linkedPlan.kodeAkun || '-'}</span>
+                            </p>
                           )}
                         </td>
                         <td className="py-3 pr-3">
@@ -929,28 +958,48 @@ export const FinanceManagementView: React.FC = () => {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block font-medium">Jenis Belanja *</label>
+              <select
+                value={pJenisBelanja}
+                onChange={(e) => setPJenisBelanja(e.target.value as ExpenseCategoryCode)}
+                required
+                className="h-10 w-full rounded-xl border border-[#E5EAF1] bg-white px-3 dark:border-slate-700 dark:bg-slate-800"
+              >
+                <option value="51">{EXPENSE_CATEGORY_LABELS['51']}</option>
+                <option value="52">{EXPENSE_CATEGORY_LABELS['52']}</option>
+                <option value="53">{EXPENSE_CATEGORY_LABELS['53']}</option>
+              </select>
+            </div>
             <div>
               <label className="mb-1 block font-medium">Kode Akun / Output</label>
               <input
                 type="text"
                 value={pKodeAkun}
                 onChange={(e) => setPKodeAkun(e.target.value)}
-                placeholder="521111 / 524111"
+                placeholder={
+                  pJenisBelanja === '51'
+                    ? '511111 / 512211'
+                    : pJenisBelanja === '53'
+                    ? '532111 / 533111'
+                    : '521111 / 524111'
+                }
                 className="h-10 w-full rounded-xl border border-[#E5EAF1] px-3 font-mono dark:border-slate-700 dark:bg-slate-800"
               />
             </div>
-            <div className="sm:col-span-2">
-              <label className="mb-1 block font-medium">Nama Program / Komponen Belanja *</label>
-              <input
-                type="text"
-                required
-                value={pNamaProgram}
-                onChange={(e) => setPNamaProgram(e.target.value)}
-                placeholder="Contoh: Operasional Perkantoran & Pemeliharaan"
-                className="h-10 w-full rounded-xl border border-[#E5EAF1] px-3 dark:border-slate-700 dark:bg-slate-800"
-              />
-            </div>
+          </div>
+
+          <div>
+            <label className="mb-1 block font-medium">Nama Program / Komponen Belanja *</label>
+            <input
+              type="text"
+              required
+              value={pNamaProgram}
+              onChange={(e) => setPNamaProgram(e.target.value)}
+              placeholder="Contoh: Operasional Perkantoran & Pemeliharaan"
+              className="h-10 w-full rounded-xl border border-[#E5EAF1] px-3 dark:border-slate-700 dark:bg-slate-800"
+            />
           </div>
 
           <div>
@@ -1111,6 +1160,27 @@ export const FinanceManagementView: React.FC = () => {
                   </option>
                 ))}
             </select>
+
+            {selectedLinkedPlan && selectedLinkedPlanJenis && (
+              <div className="mt-2.5 grid grid-cols-1 gap-2 rounded-xl border border-[#E5EAF1] bg-[#F8FAFC] p-3 sm:grid-cols-2 dark:border-slate-700 dark:bg-slate-800/60">
+                <div>
+                  <p className="text-[11px] font-medium text-[#64748B] dark:text-slate-400">
+                    Jenis Belanja (Otomatis)
+                  </p>
+                  <p className="mt-0.5 font-semibold text-[#092653] dark:text-[#D9AA43]">
+                    {EXPENSE_CATEGORY_LABELS[selectedLinkedPlanJenis]}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[11px] font-medium text-[#64748B] dark:text-slate-400">
+                    Kode Akun (Otomatis)
+                  </p>
+                  <p className="mt-0.5 font-mono font-semibold text-slate-900 dark:text-white">
+                    {selectedLinkedPlan.kodeAkun || '-'}
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">

@@ -46,7 +46,7 @@ var SHEET_SCHEMAS = {
   FuelLogs: ['id', 'vehicleId', 'tanggal', 'jam', 'odometerKm', 'jenisBbm', 'liter', 'nominalBiaya', 'spbu', 'driverId', 'catatan', 'buktiFotoUrl', 'dicatatOlehId', 'dicatatOlehNama', 'createdAt'],
   ActionItems: ['id', 'agendaId', 'judulTugas', 'picUserId', 'picNama', 'unitId', 'tenggat', 'status', 'catatan', 'createdBy', 'createdAt', 'updatedAt'],
   Availabilities: ['id', 'subjekTipe', 'userId', 'driverId', 'subjekNama', 'unitId', 'jabatan', 'jenis', 'tanggalMulai', 'tanggalSelesai', 'sepanjangHari', 'waktuMulai', 'waktuSelesai', 'tujuanAtauKeterangan', 'nomorSuratTugas', 'penggantiNama', 'status', 'catatanApproval', 'approvedBy', 'createdBy', 'createdAt', 'updatedAt'],
-  BudgetPlans: ['id', 'tahunAnggaran', 'unitId', 'kodeAkun', 'namaProgram', 'paguTotal', 'rencanaQ1', 'rencanaQ2', 'rencanaQ3', 'rencanaQ4', 'catatan', 'updatedBy', 'updatedAt'],
+  BudgetPlans: ['id', 'tahunAnggaran', 'unitId', 'jenisBelanja', 'kodeAkun', 'namaProgram', 'paguTotal', 'rencanaQ1', 'rencanaQ2', 'rencanaQ3', 'rencanaQ4', 'catatan', 'updatedBy', 'updatedAt'],
   BudgetRealizations: ['id', 'tahunAnggaran', 'unitId', 'planId', 'triwulan', 'tanggal', 'nomorDokumen', 'nominal', 'uraian', 'dicatatOleh', 'createdAt'],
   AtkItems: ['id', 'kode', 'nama', 'kategori', 'satuan', 'stokTersedia', 'stokMinimum', 'keterangan', 'updatedAt'],
   AtkRequests: ['id', 'pemohonId', 'unitId', 'tanggal', 'items', 'keperluan', 'status', 'catatanApproval', 'approvedBy', 'diserahkanOleh', 'waktuSerah', 'createdAt', 'updatedAt'],

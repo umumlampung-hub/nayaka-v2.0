@@ -213,6 +213,7 @@ export const SHEET_SCHEMAS: Record<string, string[]> = {
     'id',
     'tahunAnggaran',
     'unitId',
+    'jenisBelanja',
     'kodeAkun',
     'namaProgram',
     'paguTotal',

@@ -337,10 +337,39 @@ export interface SyncQueueItem {
 
 export type QuarterNumber = 1 | 2 | 3 | 4;
 
+export type ExpenseCategoryCode = '51' | '52' | '53';
+
+export const EXPENSE_CATEGORY_LABELS: Record<ExpenseCategoryCode, string> = {
+  '51': '51 · Belanja Pegawai',
+  '52': '52 · Belanja Barang',
+  '53': '53 · Belanja Modal',
+};
+
+export const EXPENSE_CATEGORY_SHORT_LABELS: Record<ExpenseCategoryCode, string> = {
+  '51': 'Belanja Pegawai',
+  '52': 'Belanja Barang',
+  '53': 'Belanja Modal',
+};
+
+export function resolveExpenseCategory(
+  rawJenis?: unknown,
+  kodeAkun?: string
+): ExpenseCategoryCode {
+  const raw = String(rawJenis ?? '').trim();
+  if (raw.startsWith('51')) return '51';
+  if (raw.startsWith('52')) return '52';
+  if (raw.startsWith('53')) return '53';
+  const akun = String(kodeAkun ?? '').trim();
+  if (/^51\b|\/\s*51/.test(akun) || akun.startsWith('51')) return '51';
+  if (/^53\b|\/\s*53/.test(akun) || akun.startsWith('53')) return '53';
+  return '52';
+}
+
 export interface BudgetPlan {
   id: string;
   tahunAnggaran: number;
   unitId: string;
+  jenisBelanja: ExpenseCategoryCode;
   kodeAkun: string;
   namaProgram: string;
   paguTotal: number;

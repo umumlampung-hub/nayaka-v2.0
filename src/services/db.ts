@@ -20,6 +20,7 @@ import {
   OfficialResidence,
   QuarterNumber,
   ResidenceRequest,
+  resolveExpenseCategory,
   Unit,
   User,
   Vehicle,
@@ -449,11 +450,13 @@ function normalizeAuditLog(raw: Partial<AuditLogEntry> & Record<string, unknown>
 }
 
 function normalizeBudgetPlan(raw: Partial<BudgetPlan> & Record<string, unknown>): BudgetPlan {
+  const kodeAkun = asString(raw.kodeAkun);
   return {
     id: asString(raw.id),
     tahunAnggaran: asNumber(raw.tahunAnggaran, new Date().getFullYear()),
     unitId: asString(raw.unitId, 'unit-umum') || 'unit-umum',
-    kodeAkun: asString(raw.kodeAkun),
+    jenisBelanja: resolveExpenseCategory(raw.jenisBelanja, kodeAkun),
+    kodeAkun,
     namaProgram: asString(raw.namaProgram, 'Program Anggaran'),
     paguTotal: asNumber(raw.paguTotal, 0),
     rencanaQ1: asNumber(raw.rencanaQ1, 0),
