@@ -16,7 +16,6 @@ import {
   X,
 } from 'lucide-react';
 import { useNayaka } from '../../context/NayakaContext';
-import { ROLE_LABELS } from '../../types/nayaka';
 
 type AuthMode = 'LOGIN' | 'REGISTER' | 'FORGOT';
 
@@ -58,7 +57,6 @@ export const StartScreen: React.FC = () => {
     toggleTheme,
     login,
     enterAsGuest,
-    quickSwitchUser,
     registerUser,
     requestPasswordReset,
     confirmPasswordReset,
@@ -89,8 +87,6 @@ export const StartScreen: React.FC = () => {
   const [issuedSecretCode, setIssuedSecretCode] = useState('');
   const [inputSecretCode, setInputSecretCode] = useState('');
   const [newPassword, setNewPassword] = useState('');
-
-  const activeUsers = data.users.filter((u) => u.status === 'AKTIF');
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -419,50 +415,6 @@ export const StartScreen: React.FC = () => {
                   <p className="text-center text-[11px] text-[#64748B] dark:text-slate-400">
                     Akses langsung ke Dashboard, Kalender Pimpinan &amp; Analitik Beban Waktu.
                   </p>
-                </div>
-
-                {/* Quick Role Switcher untuk pengujian lintas peran */}
-                <div className="border-t border-[#E5EAF1] pt-4 dark:border-slate-800">
-                  <div className="mb-2.5 flex items-center justify-between">
-                    <p className="text-xs font-semibold text-[#092653] dark:text-slate-200">
-                      Akses Cepat Uji Peran (Sandi bawaan: <span className="font-mono">Nayaka2027!</span>)
-                    </p>
-                  </div>
-                  <div className="grid max-h-48 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
-                    {activeUsers.map((u) => (
-                      <button
-                        key={u.id}
-                        type="button"
-                        disabled={busy}
-                        onClick={async () => {
-                          setAuthError('');
-                          setAuthSuccess('');
-                          setBusy(true);
-                          try {
-                            const res = await quickSwitchUser(u.id);
-                            if (!res.ok) {
-                              if (res.username) setUsername(res.username);
-                              setAuthError(res.error || 'Gagal beralih akun.');
-                            }
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                        className="flex items-center justify-between rounded-xl border border-[#E5EAF1] bg-[#F8FAFC] px-3 py-2 text-left transition-colors hover:border-[#092653] hover:bg-white dark:border-slate-800 dark:bg-slate-800/60 dark:hover:border-[#D9AA43]"
-                      >
-                        <div className="min-w-0">
-                          <p className="truncate text-xs font-semibold text-[#092653] dark:text-white">
-                            {u.nama}
-                          </p>
-                          <p className="truncate text-[11px] text-[#64748B] dark:text-slate-400">
-                            {ROLE_LABELS[u.role]}
-                            {u.role === 'PENGELOLA_ASET' ? ` (${u.kewenanganAset})` : ''}
-                          </p>
-                        </div>
-                        <ArrowRight className="ml-2 h-3.5 w-3.5 shrink-0 text-[#D9AA43]" />
-                      </button>
-                    ))}
-                  </div>
                 </div>
               </div>
             )}

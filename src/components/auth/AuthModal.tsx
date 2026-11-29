@@ -9,7 +9,6 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { useNayaka } from '../../context/NayakaContext';
-import { ROLE_LABELS } from '../../types/nayaka';
 import { ModalShell } from '../common/ModalShell';
 
 type AuthMode = 'LOGIN' | 'REGISTER' | 'FORGOT';
@@ -28,7 +27,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const {
     data,
     login,
-    quickSwitchUser,
     registerUser,
     requestPasswordReset,
     confirmPasswordReset,
@@ -75,8 +73,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       'unit-umum';
     setRegUnitId(defaultUnit);
   }, [data.units, initialMode, isOpen]);
-
-  const activeUsers = data.users.filter((u) => u.status === 'AKTIF');
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -313,53 +309,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </button>
               </div>
             </form>
-
-            {/* Quick Role Switcher untuk pengujian lintas peran */}
-            {activeUsers.length > 0 && (
-              <div className="border-t border-[#E5EAF1] pt-4 dark:border-slate-800">
-                <p className="mb-2.5 text-xs font-semibold text-[#092653] dark:text-slate-200">
-                  Akses Cepat Uji Peran (Sandi bawaan:{' '}
-                  <span className="font-mono">Nayaka2027!</span>)
-                </p>
-                <div className="grid max-h-48 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
-                  {activeUsers.map((u) => (
-                    <button
-                      key={u.id}
-                      type="button"
-                      disabled={busy}
-                      onClick={async () => {
-                        setAuthError('');
-                        setAuthSuccess('');
-                        setBusy(true);
-                        try {
-                          const res = await quickSwitchUser(u.id);
-                          if (res.ok) {
-                            onClose();
-                          } else {
-                            if (res.username) setUsername(res.username);
-                            setAuthError(res.error || 'Gagal beralih akun.');
-                          }
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
-                      className="flex items-center justify-between rounded-xl border border-[#E5EAF1] bg-[#F8FAFC] px-3 py-2 text-left transition-colors hover:border-[#092653] hover:bg-white dark:border-slate-800 dark:bg-slate-800/60 dark:hover:border-[#D9AA43]"
-                    >
-                      <div className="min-w-0">
-                        <p className="truncate text-xs font-semibold text-[#092653] dark:text-white">
-                          {u.nama}
-                        </p>
-                        <p className="truncate text-[11px] text-[#64748B] dark:text-slate-400">
-                          {ROLE_LABELS[u.role]}
-                          {u.role === 'PENGELOLA_ASET' ? ` (${u.kewenanganAset})` : ''}
-                        </p>
-                      </div>
-                      <ArrowRight className="ml-2 h-3.5 w-3.5 shrink-0 text-[#D9AA43]" />
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
           </div>
         )}
 

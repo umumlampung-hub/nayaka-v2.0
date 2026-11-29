@@ -65,7 +65,6 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
     toggleTheme,
     unreadNotificationsCount,
     logout,
-    quickSwitchUser,
     syncNow,
     isSyncing,
   } = useNayaka();
@@ -73,7 +72,6 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   const isOnline = useOnlineStatus();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-  const [switchOpen, setSwitchOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [profileModalTab, setProfileModalTab] = useState<ProfileModalTab | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -160,7 +158,6 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   );
 
   const visibleNavItems = navItems.filter((n) => n.visible);
-  const activeUsers = data.users.filter((u) => u.status === 'AKTIF');
 
   const handleSelectNav = (id: MenuViewId) => {
     setActiveMenu(id);
@@ -250,35 +247,8 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
           </nav>
         </div>
 
-        {/* User Profile & Quick Switch / Logout */}
+        {/* User Profile & Logout */}
         <div className="relative border-t border-white/10 p-3">
-          {!guest && switchOpen && !collapsed && (
-            <div className="mb-2 max-h-56 overflow-y-auto rounded-xl border border-white/15 bg-[#061A3A] p-2 shadow-xl">
-              <p className="px-2 py-1 text-[11px] font-semibold text-[#D9AA43]">
-                Ganti Akun Peran Cepat
-              </p>
-              {activeUsers.map((u) => (
-                <button
-                  key={u.id}
-                  type="button"
-                  onClick={() => {
-                    void quickSwitchUser(u.id);
-                    setSwitchOpen(false);
-                  }}
-                  className={`flex w-full flex-col rounded-lg px-2 py-1.5 text-left text-xs hover:bg-white/10 ${
-                    u.id === currentUser?.id ? 'bg-white/10 font-semibold text-[#D9AA43]' : 'text-slate-200'
-                  }`}
-                >
-                  <span className="truncate">{u.nama}</span>
-                  <span className="truncate text-[10px] text-slate-400">
-                    {ROLE_LABELS[u.role]}
-                    {u.role === 'PENGELOLA_ASET' ? ` · ${u.kewenanganAset}` : ''}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-
           <div className={`flex ${collapsed ? 'flex-col items-center gap-2' : 'items-center justify-between gap-2'}`}>
             {guest ? (
               <div className={`flex min-w-0 items-center ${collapsed ? 'justify-center p-1' : 'p-1.5'}`}>
@@ -294,13 +264,9 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
               </div>
             ) : (
               <>
-                <button
-                  type="button"
-                  onClick={() => !collapsed && setSwitchOpen((s) => !s)}
-                  title={collapsed ? currentUser?.nama : 'Klik untuk beralih peran cepat'}
-                  className={`flex min-w-0 items-center rounded-xl text-left hover:bg-white/10 ${
-                    collapsed ? 'justify-center p-1.5' : 'p-1.5'
-                  }`}
+                <div
+                  title={currentUser?.nama}
+                  className={`flex min-w-0 items-center ${collapsed ? 'justify-center p-1.5' : 'p-1.5'}`}
                 >
                   <UserAvatar
                     src={currentUser?.fotoUrl}
@@ -316,7 +282,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
                       </p>
                     </div>
                   )}
-                </button>
+                </div>
 
                 <button
                   type="button"

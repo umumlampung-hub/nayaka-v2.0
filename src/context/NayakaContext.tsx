@@ -212,7 +212,6 @@ interface NayakaContextValue {
   // Auth
   login: (usernameOrEmail: string, password: string) => Promise<{ ok: boolean; error?: string }>;
   enterAsGuest: () => void;
-  quickSwitchUser: (userId: string) => Promise<{ ok: boolean; username?: string; error?: string }>;
   logout: () => void;
   registerUser: (input: {
     nama: string;
@@ -1152,30 +1151,6 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       variant: 'info',
     });
   }, [persistAuthToken, pushToast]);
-
-  const quickSwitchUser = useCallback(
-    async (userId: string): Promise<{ ok: boolean; username?: string; error?: string }> => {
-      const found = dataRef.current.users.find((u) => u.id === userId && u.status === 'AKTIF');
-      if (!found) {
-        return { ok: false, error: 'Akun aktif tidak ditemukan.' };
-      }
-      const res = await performLogin(found.username, 'Nayaka2027!');
-      if (!res.ok) {
-        const errMsg =
-          res.error && res.error.toLowerCase().includes('password')
-            ? `Akun ${found.nama} telah memakai password khusus. Silakan login manual dengan password tersebut.`
-            : res.error || 'Gagal beralih akun.';
-        pushToast({
-          title: 'Login Manual Diperlukan',
-          message: errMsg,
-          variant: 'warning',
-        });
-        return { ok: false, username: found.username, error: errMsg };
-      }
-      return { ok: true };
-    },
-    [performLogin, pushToast]
-  );
 
   const logout = useCallback(() => {
     persistAuthToken(null);
@@ -3347,7 +3322,6 @@ export const NayakaProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     completeServerReauth,
     login,
     enterAsGuest,
-    quickSwitchUser,
     logout,
     registerUser,
     requestPasswordReset,
