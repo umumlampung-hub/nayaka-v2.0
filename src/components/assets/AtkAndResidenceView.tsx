@@ -376,8 +376,8 @@ export const AtkAndResidenceView: React.FC = () => {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-col justify-between gap-4 rounded-2xl border border-[#E5EAF1] bg-white p-5 lg:flex-row lg:items-center dark:border-slate-800 dark:bg-slate-900">
-        <div>
+      <div className="flex flex-col justify-between gap-4 rounded-2xl border border-[#E5EAF1] bg-white p-5 xl:flex-row xl:items-center dark:border-slate-800 dark:bg-slate-900">
+        <div className="min-w-0 flex-1">
           <h1 className="font-display text-xl font-bold text-[#092653] dark:text-white">
             Permintaan ATK &amp; Pengelolaan Rumah Dinas
           </h1>
@@ -389,21 +389,21 @@ export const AtkAndResidenceView: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="grid shrink-0 grid-cols-1 gap-2.5 sm:inline-grid sm:grid-cols-2">
           <button
             type="button"
             onClick={openAtkRequestModal}
-            className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[#092653] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#183D6B]"
+            className="inline-flex h-10 w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-[#092653] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#183D6B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D9AA43]"
           >
-            <Plus className="h-3.5 w-3.5 text-[#D9AA43]" />
+            <Plus className="h-3.5 w-3.5 shrink-0 text-[#D9AA43]" />
             <span>Ajukan Permintaan ATK</span>
           </button>
           <button
             type="button"
             onClick={openResRequestModal}
-            className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[#092653] bg-white px-3.5 text-xs font-semibold text-[#092653] transition-colors hover:bg-[#F3F5F9] dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"
+            className="inline-flex h-10 w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-[#092653] bg-white px-4 text-xs font-semibold text-[#092653] transition-colors hover:bg-[#F3F5F9] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D9AA43] dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
           >
-            <KeyRound className="h-3.5 w-3.5 text-[#D9AA43]" />
+            <KeyRound className="h-3.5 w-3.5 shrink-0 text-[#D9AA43]" />
             <span>Ajukan Permohonan Rumdin</span>
           </button>
         </div>
@@ -455,41 +455,41 @@ export const AtkAndResidenceView: React.FC = () => {
           <button
             type="button"
             onClick={() => setTab('ATK_REQ')}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold ${
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-semibold ${
               tab === 'ATK_REQ' ? 'bg-[#092653] text-white' : 'text-slate-600 dark:text-slate-300'
             }`}
           >
-            <PackageCheck className="h-3.5 w-3.5" />
+            <PackageCheck className="h-3.5 w-3.5 shrink-0" />
             <span>Permintaan ATK ({filteredAtkRequests.length})</span>
           </button>
           <button
             type="button"
             onClick={() => setTab('ATK_STOK')}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold ${
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-semibold ${
               tab === 'ATK_STOK' ? 'bg-[#092653] text-white' : 'text-slate-600 dark:text-slate-300'
             }`}
           >
-            <Boxes className="h-3.5 w-3.5" />
+            <Boxes className="h-3.5 w-3.5 shrink-0" />
             <span>Stok &amp; Katalog ATK ({data.atkItems.length})</span>
           </button>
           <button
             type="button"
             onClick={() => setTab('RUMDIN_UNIT')}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold ${
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-semibold ${
               tab === 'RUMDIN_UNIT' ? 'bg-[#092653] text-white' : 'text-slate-600 dark:text-slate-300'
             }`}
           >
-            <Home className="h-3.5 w-3.5" />
+            <Home className="h-3.5 w-3.5 shrink-0" />
             <span>Rumah Dinas ({data.officialResidences.length})</span>
           </button>
           <button
             type="button"
             onClick={() => setTab('RUMDIN_REQ')}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold ${
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-2 text-xs font-semibold ${
               tab === 'RUMDIN_REQ' ? 'bg-[#092653] text-white' : 'text-slate-600 dark:text-slate-300'
             }`}
           >
-            <Wrench className="h-3.5 w-3.5" />
+            <Wrench className="h-3.5 w-3.5 shrink-0" />
             <span>Permohonan Rumdin ({filteredResRequests.length})</span>
           </button>
         </div>

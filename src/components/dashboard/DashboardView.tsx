@@ -288,6 +288,81 @@ export const DashboardView: React.FC = () => {
     ).length;
   }, [currentUser, data.availabilities]);
 
+  const quickActions = useMemo(() => {
+    const items: Array<{
+      id: string;
+      label: string;
+      icon: React.FC<{ className?: string }>;
+      onClick: () => void;
+      variant: 'highlight' | 'primary' | 'secondary';
+    }> = [];
+
+    if (canAccessExecutiveSpace(currentUser)) {
+      items.push({
+        id: 'ruang-pimpinan',
+        label: 'Ruang Pimpinan',
+        icon: Briefcase,
+        onClick: () => setActiveMenu('ruang-pimpinan'),
+        variant: 'highlight',
+      });
+    }
+    if (canCreateAgenda(currentUser)) {
+      items.push({
+        id: 'rekam-agenda',
+        label: 'Rekam Agenda',
+        icon: CalendarPlus,
+        onClick: () => setActiveMenu('rekam-agenda'),
+        variant: 'primary',
+      });
+    }
+    if (canSubmitLoan(currentUser)) {
+      items.push({
+        id: 'peminjaman',
+        label: 'Pinjam Mobil / Alat',
+        icon: Car,
+        onClick: () => setActiveMenu('peminjaman'),
+        variant: 'secondary',
+      });
+    }
+    if (canAccessAtkOrResidence(currentUser)) {
+      items.push({
+        id: 'atk-rumah-dinas',
+        label: 'ATK & Rumah Dinas',
+        icon: PackageCheck,
+        onClick: () => setActiveMenu('atk-rumah-dinas'),
+        variant: 'secondary',
+      });
+    }
+    if (currentUser?.role === 'PENGELOLA_KEUANGAN') {
+      items.push({
+        id: 'pengelolaan-keuangan',
+        label: 'Pengelolaan Keuangan',
+        icon: Landmark,
+        onClick: () => setActiveMenu('pengelolaan-keuangan'),
+        variant: 'primary',
+      });
+    }
+    if (currentUser?.role === 'PENGELOLA_DINAS_LUAR') {
+      items.push({
+        id: 'manajemen-kehadiran',
+        label: 'Manajemen Kehadiran',
+        icon: Plane,
+        onClick: () => setActiveMenu('manajemen-kehadiran'),
+        variant: 'primary',
+      });
+    }
+    return items;
+  }, [currentUser, setActiveMenu]);
+
+  const quickActionGridClass =
+    quickActions.length <= 1
+      ? 'grid-cols-1 sm:inline-grid sm:grid-cols-1'
+      : quickActions.length === 2
+      ? 'grid-cols-1 sm:grid-cols-2 lg:inline-grid lg:grid-cols-2'
+      : quickActions.length === 3
+      ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3'
+      : 'grid-cols-1 sm:grid-cols-2 xl:grid-cols-4';
+
   return (
     <div className="space-y-6">
       {/* Hero Welcome Banner */}
@@ -298,14 +373,14 @@ export const DashboardView: React.FC = () => {
           referrerPolicy="no-referrer"
           className="absolute inset-0 h-full w-full object-cover object-right opacity-45"
         />
-        <div className="relative z-10 flex flex-col justify-between gap-5 bg-gradient-to-r from-[#092653] via-[#092653]/90 to-transparent p-6 sm:flex-row sm:items-center sm:p-7">
-          <div>
+        <div className="relative z-10 flex flex-col gap-5 bg-gradient-to-r from-[#092653] via-[#092653]/90 to-[#092653]/45 p-6 sm:p-7">
+          <div className="max-w-2xl">
             <p className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#D9AA43]">
               <span>{formatTanggalId(today, true)}</span>
               <span className="text-white/40">·</span>
               <span className="font-mono font-semibold tabular-nums">{timeWib} WIB</span>
             </p>
-            <h1 className="mt-1 font-display text-2xl font-bold text-white sm:text-3xl">
+            <h1 className="mt-1 font-display text-2xl font-bold text-balance text-white sm:text-3xl">
               {getGreetingWib(timeWib)}, {currentUser?.nama}
             </h1>
             <p className="mt-1 text-sm text-slate-200">
@@ -315,68 +390,35 @@ export const DashboardView: React.FC = () => {
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            {canAccessExecutiveSpace(currentUser) && (
-              <button
-                type="button"
-                onClick={() => setActiveMenu('ruang-pimpinan')}
-                className="inline-flex h-10 items-center gap-2 rounded-xl border border-[#D9AA43]/60 bg-[#D9AA43]/15 px-4 text-xs font-bold text-[#D9AA43] backdrop-blur-xs hover:bg-[#D9AA43]/25"
-              >
-                <Briefcase className="h-4 w-4" />
-                <span>Ruang Pimpinan</span>
-              </button>
-            )}
-            {canCreateAgenda(currentUser) && (
-              <button
-                type="button"
-                onClick={() => setActiveMenu('rekam-agenda')}
-                className="inline-flex h-10 items-center gap-2 rounded-xl bg-[#D9AA43] px-4 text-xs font-bold text-[#092653] hover:bg-[#e4b855]"
-              >
-                <CalendarPlus className="h-4 w-4" />
-                <span>Rekam Agenda</span>
-              </button>
-            )}
-            {canSubmitLoan(currentUser) && (
-              <button
-                type="button"
-                onClick={() => setActiveMenu('peminjaman')}
-                className="inline-flex h-10 items-center gap-2 rounded-xl border border-white/30 bg-white/10 px-4 text-xs font-semibold text-white backdrop-blur-xs hover:bg-white/20"
-              >
-                <Car className="h-4 w-4 text-[#D9AA43]" />
-                <span>Pinjam Mobil / Alat</span>
-              </button>
-            )}
-            {canAccessAtkOrResidence(currentUser) && (
-              <button
-                type="button"
-                onClick={() => setActiveMenu('atk-rumah-dinas')}
-                className="inline-flex h-10 items-center gap-2 rounded-xl border border-white/30 bg-white/10 px-4 text-xs font-semibold text-white backdrop-blur-xs hover:bg-white/20"
-              >
-                <PackageCheck className="h-4 w-4 text-[#D9AA43]" />
-                <span>ATK &amp; Rumah Dinas</span>
-              </button>
-            )}
-            {currentUser?.role === 'PENGELOLA_KEUANGAN' && (
-              <button
-                type="button"
-                onClick={() => setActiveMenu('pengelolaan-keuangan')}
-                className="inline-flex h-10 items-center gap-2 rounded-xl bg-[#D9AA43] px-4 text-xs font-bold text-[#092653] hover:bg-[#e4b855]"
-              >
-                <Landmark className="h-4 w-4" />
-                <span>Pengelolaan Keuangan</span>
-              </button>
-            )}
-            {currentUser?.role === 'PENGELOLA_DINAS_LUAR' && (
-              <button
-                type="button"
-                onClick={() => setActiveMenu('manajemen-kehadiran')}
-                className="inline-flex h-10 items-center gap-2 rounded-xl bg-[#D9AA43] px-4 text-xs font-bold text-[#092653] hover:bg-[#e4b855]"
-              >
-                <Plane className="h-4 w-4" />
-                <span>Manajemen Kehadiran</span>
-              </button>
-            )}
-          </div>
+          {quickActions.length > 0 && (
+            <div className="border-t border-white/15 pt-4">
+              <div className={`grid gap-2.5 ${quickActionGridClass}`}>
+                {quickActions.map((action) => {
+                  const Icon = action.icon;
+                  const variantClass =
+                    action.variant === 'primary'
+                      ? 'bg-[#D9AA43] text-[#092653] font-bold hover:bg-[#e4b855]'
+                      : action.variant === 'highlight'
+                      ? 'border border-[#D9AA43]/60 bg-[#D9AA43]/15 text-[#D9AA43] font-bold backdrop-blur-xs hover:bg-[#D9AA43]/25'
+                      : 'border border-white/30 bg-white/10 text-white font-semibold backdrop-blur-xs hover:bg-white/20';
+                  const iconClass =
+                    action.variant === 'secondary' ? 'h-4 w-4 shrink-0 text-[#D9AA43]' : 'h-4 w-4 shrink-0';
+
+                  return (
+                    <button
+                      key={action.id}
+                      type="button"
+                      onClick={action.onClick}
+                      className={`inline-flex h-10 w-full items-center justify-center gap-2 whitespace-nowrap rounded-xl px-4 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D9AA43] ${variantClass}`}
+                    >
+                      <Icon className={iconClass} />
+                      <span className="truncate">{action.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       </section>
 
